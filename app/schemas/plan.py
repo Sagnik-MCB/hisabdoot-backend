@@ -33,6 +33,7 @@ class PlanItemOut(BaseModel):
     # computed fields
     spent: int = 0
     remaining: int = 0
+    today_spent: int = 0
     limit: int = 0
     can: int = 0
     forecast: int = 0

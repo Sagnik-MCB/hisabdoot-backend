@@ -21,7 +21,7 @@ def _item_out(db: Session, mk: str, it: PlanItem) -> PlanItemOut:
         id=it.id, name=it.name, E=it.E, plan_e=it.plan_e,
         type=it.type, due=it.due, done=it.done, done_date=it.done_date,
         hidden=it.hidden, removed=it.removed,
-        spent=s["X"], remaining=s["remaining"], limit=s["limit"],
+        spent=s["X"], today_spent=s["today_spent"], remaining=s["remaining"], limit=s["limit"],
         can=s["can"], forecast=s["F"], pct=s["pct"], status=s["status"],
     )
 
