@@ -1,174 +1,286 @@
-from fastapi import Body, APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
-from typing import Optional
+import time
 
+from fastapi import APIRouter, Depends, Response
+from sqlalchemy.orm import Session
+
+from app.core.config import settings as cfg
 from app.core.database import get_db
+from app.core.deps import ensure_unlocked, get_current_user, require_unlocked, unlock_state
+from app.core.errors import ApiError
+from app.core.security import (create_unlock_token, hash_secret, new_id, new_recovery_key,
+                               normalize_recovery_key, pattern_legacy_value, verify_app_secret)
 from app.models.settings import AppSettings
-from app.schemas.settings import SettingsOut, SecurityUpdate, RemindersUpdate
-from app.core.security import hash_app_pin, verify_app_pin, new_salt, new_recovery_key
+from app.models.user import User
+from app.schemas.settings import (BioIn, ChangePasswordIn, KeysIn, KeysOut, OnboardIn, OnboardOut,
+                                  RecoveryCommitIn, RemindersUpdate, ResetPasswordIn, SecurityUpdate,
+                                  SetPatternIn, SettingsOut, UnlockIn)
+from app.services.seed import ensure_settings
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
+KEY_FIELDS = ("kdf_iter", "salt_pw", "wrapped_dek_pw", "salt_rk", "wrapped_dek_rk")
 
-def get_settings(db: Session) -> AppSettings:
-    s = db.query(AppSettings).filter(AppSettings.id == "main").first()
-    if not s:
-        s = AppSettings(id="main")
-        db.add(s); db.commit(); db.refresh(s)
+
+def get_settings(db: Session, user: User) -> AppSettings:
+    s = ensure_settings(db, user.id)
+    db.commit()
     return s
+
+
+def _settings_dep(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> AppSettings:
+    return get_settings(db, user)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
 
 
 def _out(s: AppSettings) -> SettingsOut:
     return SettingsOut(
-        theme=s.theme, app_lock=s.app_lock, finger=s.finger, face=s.face,
-        rem_count=s.rem_count, rem_start=s.rem_start, rem_gap=s.rem_gap,
-        rem_tone=s.rem_tone, rem_tone_name=s.rem_tone_name,
-        rem_perms=s.rem_perms or {},
-        backup_auto=s.backup_auto, backup_last_at=s.backup_last_at,
+        theme=s.theme or "auto", app_lock=bool(s.app_lock),
+        finger=s.finger is not False, face=s.face is not False,
+        rem_count=s.rem_count if s.rem_count is not None else 10,
+        rem_start=s.rem_start or "21:00", rem_gap=s.rem_gap if s.rem_gap is not None else 15,
+        rem_tone=s.rem_tone or "radar", rem_tone_name=s.rem_tone_name or "Radar",
+        rem_perms=s.rem_perms or {"notif": True, "exact": True, "dnd": False, "battery": False},
+        backup_auto=s.backup_auto is not False, backup_last_at=s.backup_last_at,
         backup_last_kind=s.backup_last_kind,
-        onboarded=s.onboarded, phone_face=s.phone_face,
+        onboarded=bool(s.onboarded), phone_face=s.phone_face is not False,
         morning_pending=s.morning_pending,
         days=s.days or {}, last_choice=s.last_choice or {},
         has_password=bool(s.pw_hash), has_pattern=bool(s.pattern_hash),
+        has_recovery=bool(s.recovery_hash), bio_enabled=bool(s.bio_hash),
+        has_keys=bool(s.wrapped_dek_pw or s.wrapped_dek_rk),
+        fails=s.fails or 0, locked_until=s.locked_until or 0,
     )
 
 
+# ── lockout helpers (3 fails -> 30 s, doubling, max 600 s) ───────────────────
+
+def _check_lock(s: AppSettings) -> None:
+    if s.locked_until and s.locked_until > _now_ms():
+        raise ApiError(429, "too_many_attempts", locked_until=s.locked_until)
+
+
+def _register_fail(db: Session, s: AppSettings, detail: str = "invalid_credential") -> ApiError:
+    s.fails = (s.fails or 0) + 1
+    if s.fails >= 3:
+        delay = min(600, 30 * 2 ** min(s.fails - 3, 5))
+        s.locked_until = _now_ms() + delay * 1000
+    db.commit()
+    return ApiError(401, detail, fails=s.fails, locked_until=s.locked_until or 0)
+
+
+def _reset_fails(s: AppSettings) -> None:
+    s.fails = 0
+    s.locked_until = 0
+
+
+def _verify_password(s: AppSettings, password: str) -> bool:
+    ok, rehash = verify_app_secret(password, s.pw_hash)
+    if ok and rehash:
+        s.pw_hash = hash_secret(password)  # legacy SHA-256 -> Argon2id
+    return ok
+
+
+def _verify_pattern(s: AppSettings, pattern: str) -> bool:
+    if not pattern or not pattern.isdigit():
+        return False
+    ok, rehash = verify_app_secret(pattern, s.pattern_hash, legacy_value=pattern_legacy_value(pattern))
+    if ok and rehash:
+        s.pattern_hash = hash_secret(pattern)
+    return ok
+
+
+def _verify_recovery(s: AppSettings, key: str) -> bool:
+    norm = normalize_recovery_key(key)
+    ok, rehash = verify_app_secret(norm, s.recovery_hash)
+    if ok and rehash:
+        s.recovery_hash = hash_secret(norm)
+    return ok
+
+
+# ── read / simple updates ────────────────────────────────────────────────────
+
 @router.get("", response_model=SettingsOut)
-def read_settings(db: Session = Depends(get_db)):
-    return _out(get_settings(db))
+def read_settings(s: AppSettings = Depends(_settings_dep)):
+    return _out(s)
 
 
 @router.patch("/theme")
-def set_theme(theme: str, db: Session = Depends(get_db)):
-    s = get_settings(db)
+def set_theme(theme: str, db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
     if theme not in ("auto", "light", "dark"):
-        raise HTTPException(400)
-    s.theme = theme; db.commit()
+        raise ApiError(400, "invalid_theme")
+    s.theme = theme
+    db.commit()
     return {"theme": theme}
 
 
 @router.patch("/reminders", response_model=SettingsOut)
-def update_reminders(body: RemindersUpdate, db: Session = Depends(get_db)):
-    s = get_settings(db)
+def update_reminders(body: RemindersUpdate, db: Session = Depends(get_db),
+                     s: AppSettings = Depends(_settings_dep)):
     for k, v in body.model_dump(exclude_none=True).items():
         setattr(s, k, v)
     db.commit()
     return _out(s)
 
 
-@router.patch("/security")
-def update_security(body: SecurityUpdate, db: Session = Depends(get_db)):
-    s = get_settings(db)
+@router.patch("/security", dependencies=[Depends(require_unlocked)])
+def update_security(body: SecurityUpdate, db: Session = Depends(get_db),
+                    s: AppSettings = Depends(_settings_dep)):
     for k, v in body.model_dump(exclude_none=True).items():
         setattr(s, k, v)
     db.commit()
     return {"ok": True}
 
 
-@router.post("/change-password")
-def change_password(current_password: str = Body(...), new_password: str = Body(...), db: Session = Depends(get_db)):
-    s = get_settings(db)
-    if s.pw_hash and not verify_app_pin(current_password, s.pw_hash):
-        raise HTTPException(401, detail="Current password incorrect")
-    s.salt = new_salt()
-    s.pw_hash = hash_app_pin(new_password)
-    db.commit()
-    return {"ok": True}
-
-
-@router.post("/set-pattern")
-def set_pattern(pattern: str = Body(..., embed=True), db: Session = Depends(get_db)):
-    s = get_settings(db)
-    # pattern is digit string "03678", normalise to 0-indexed
-    normalised = "".join(str(int(c) - 1) for c in pattern if c.isdigit())
-    s.pattern_hash = hash_app_pin(normalised)
-    db.commit()
-    return {"ok": True}
-
-
-@router.post("/new-recovery-key")
-def create_recovery_key(db: Session = Depends(get_db)):
-    s = get_settings(db)
-    key = new_recovery_key()
-    s.recovery_hash = hash_app_pin(key.replace("-", ""))
-    db.commit()
-    return {"key": key}
-
-
-@router.post("/unlock")
-def unlock(credential: str = Body(...), type: str = Body("password"), db: Session = Depends(get_db)):
-    """Verify password or pattern. Returns 200 if valid."""
-    s = get_settings(db)
-    from app.services.calc import today_str
-    import time
-    if s.locked_until and s.locked_until > int(time.time() * 1000):
-        raise HTTPException(429, detail="Too many attempts")
-    ok = False
-    if type == "password":
-        ok = verify_app_pin(credential, s.pw_hash)
-    elif type == "pattern":
-        normalised = "".join(str(int(c) - 1) for c in credential if c.isdigit())
-        ok = verify_app_pin(normalised, s.pattern_hash)
-    if not ok:
-        s.fails = (s.fails or 0) + 1
-        if s.fails >= 3:
-            import time as _time
-            delay = min(600, 30 * 2 ** (s.fails - 3))
-            s.locked_until = int(_time.time() * 1000) + delay * 1000
-        db.commit()
-        raise HTTPException(401, detail="Invalid credential")
-    s.fails = 0; s.locked_until = 0
-    db.commit()
-    return {"unlocked": True}
-
-
 @router.patch("/days")
-def update_days(days: dict, db: Session = Depends(get_db)):
-    s = get_settings(db)
-    current = s.days or {}
-    current.update(days)
-    s.days = current
+def update_days(days: dict, db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
+    s.days = {**(s.days or {}), **days}
     db.commit()
     return s.days
 
 
 @router.patch("/last-choice")
-def update_last_choice(choices: dict, db: Session = Depends(get_db)):
-    s = get_settings(db)
-    current = s.last_choice or {}
-    current.update(choices)
-    s.last_choice = current
+def update_last_choice(choices: dict, db: Session = Depends(get_db),
+                       s: AppSettings = Depends(_settings_dep)):
+    s.last_choice = {**(s.last_choice or {}), **choices}
     db.commit()
     return s.last_choice
 
 
-@router.post("/onboard")
-def onboard(password: str = Body(..., embed=True), db: Session = Depends(get_db)):
-    s = get_settings(db)
-    s.pw_hash = hash_app_pin(password)
-    s.salt = new_salt()
+# ── onboarding / app password / pattern ──────────────────────────────────────
+
+@router.post("/onboard", response_model=OnboardOut)
+def onboard(body: OnboardIn, db: Session = Depends(get_db), user: User = Depends(get_current_user),
+            s: AppSettings = Depends(_settings_dep)):
+    if s.onboarded:
+        raise ApiError(409, "already_onboarded")
+    s.pw_hash = hash_secret(body.password)
+    s.pattern_hash = hash_secret(body.pattern) if body.pattern else ""
     s.onboarded = True
+    _reset_fails(s)
     db.commit()
-    return _out(s)
+    return OnboardOut(**_out(s).model_dump(), unlock_token=create_unlock_token(user.id))
+
+
+@router.post("/unlock")
+def unlock(body: UnlockIn, db: Session = Depends(get_db), user: User = Depends(get_current_user),
+           s: AppSettings = Depends(_settings_dep)):
+    _check_lock(s)
+    if body.method == "password":
+        ok = _verify_password(s, body.credential)
+    elif body.method == "pattern":
+        ok = _verify_pattern(s, body.credential)
+    else:
+        ok = bool(s.bio_hash) and verify_app_secret(body.credential, s.bio_hash)[0]
+    if not ok:
+        raise _register_fail(db, s)
+    _reset_fails(s)
+    db.commit()
+    return {"unlock_token": create_unlock_token(user.id), "expires_in": cfg.UNLOCK_TOKEN_SECONDS}
+
+
+@router.post("/change-password", dependencies=[Depends(require_unlocked)])
+def change_password(body: ChangePasswordIn, db: Session = Depends(get_db),
+                    s: AppSettings = Depends(_settings_dep)):
+    if s.pw_hash and not _verify_password(s, body.current_password):
+        raise ApiError(401, "invalid_credential")
+    s.pw_hash = hash_secret(body.new_password)
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/set-pattern", dependencies=[Depends(require_unlocked)])
+def set_pattern(body: SetPatternIn, db: Session = Depends(get_db),
+                s: AppSettings = Depends(_settings_dep)):
+    s.pattern_hash = hash_secret(body.pattern) if body.pattern else ""
+    db.commit()
+    return {"ok": True, "has_pattern": bool(body.pattern)}
+
+
+# ── recovery key (HIS-17) ────────────────────────────────────────────────────
+
+@router.post("/recovery-key/initial")
+def recovery_initial(db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
+    if s.recovery_hash:
+        raise ApiError(409, "recovery_exists")
+    key = new_recovery_key()
+    s.recovery_hash = hash_secret(normalize_recovery_key(key))
+    db.commit()
+    return {"key": key}
+
+
+@router.post("/recovery-key/prepare", dependencies=[Depends(require_unlocked)])
+def recovery_prepare(db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
+    key = new_recovery_key()
+    s.pending_recovery_hash = hash_secret(normalize_recovery_key(key))
+    s.pending_recovery_id = new_id()
+    db.commit()
+    return {"key": key, "prepare_id": s.pending_recovery_id}
+
+
+@router.post("/recovery-key/commit", status_code=204, dependencies=[Depends(require_unlocked)])
+def recovery_commit(body: RecoveryCommitIn, db: Session = Depends(get_db),
+                    s: AppSettings = Depends(_settings_dep)):
+    if not s.pending_recovery_id or body.prepare_id != s.pending_recovery_id:
+        raise ApiError(409, "invalid_prepare_id")
+    s.recovery_hash = s.pending_recovery_hash
+    s.pending_recovery_hash = None
+    s.pending_recovery_id = None
+    db.commit()
+    return Response(status_code=204)
 
 
 @router.post("/reset-password")
-def reset_password(recovery_key: str = Body(...), new_password: str = Body(...), db: Session = Depends(get_db)):
-    s = get_settings(db)
-    import time
-    if s.locked_until and s.locked_until > int(time.time() * 1000):
-        raise HTTPException(429, detail="Too many attempts")
-    if not s.recovery_hash or not verify_app_pin(recovery_key.replace("-", "").upper(), s.recovery_hash):
-        s.fails = (s.fails or 0) + 1
-        if s.fails >= 3:
-            s.locked_until = int(time.time() * 1000) + min(600, 30 * 2 ** min(s.fails - 3, 5)) * 1000
-        db.commit()
-        raise HTTPException(401, detail="Invalid recovery key")
-    if not new_password:
-        raise HTTPException(422, detail="Password required")
-    s.pw_hash = hash_app_pin(new_password)
-    s.salt = new_salt()
-    s.fails = 0
-    s.locked_until = 0
+def reset_password(body: ResetPasswordIn, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user), s: AppSettings = Depends(_settings_dep)):
+    _check_lock(s)
+    if not s.recovery_hash or not _verify_recovery(s, body.recovery_key):
+        raise _register_fail(db, s, "invalid_recovery_key")
+    new_key = new_recovery_key()
+    s.pw_hash = hash_secret(body.new_password)
+    s.pattern_hash = ""
+    s.recovery_hash = hash_secret(normalize_recovery_key(new_key))
+    s.pending_recovery_hash = None
+    s.pending_recovery_id = None
+    _reset_fails(s)
     db.commit()
-    return {"ok": True}
+    # Client must now re-wrap its DEK (PUT /settings/keys) with the new password + new key.
+    return {"unlock_token": create_unlock_token(user.id), "expires_in": cfg.UNLOCK_TOKEN_SECONDS,
+            "new_recovery_key": new_key}
+
+
+# ── envelope-encryption key material (HIS-18) ────────────────────────────────
+
+@router.get("/keys", response_model=KeysOut)
+def get_keys(s: AppSettings = Depends(_settings_dep)):
+    return KeysOut(**{k: getattr(s, k) for k in KEY_FIELDS})
+
+
+@router.put("/keys", response_model=KeysOut)
+def put_keys(body: KeysIn, db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep),
+             unlocked: bool = Depends(unlock_state)):
+    # First upload (nothing stored yet) is allowed without unlock (onboarding); changes need unlock.
+    if any(getattr(s, k) for k in KEY_FIELDS):
+        ensure_unlocked(unlocked)
+    for k, v in body.model_dump(exclude_unset=True).items():
+        setattr(s, k, v)
+    db.commit()
+    return KeysOut(**{k: getattr(s, k) for k in KEY_FIELDS})
+
+
+# ── biometric secret ─────────────────────────────────────────────────────────
+
+@router.post("/bio", dependencies=[Depends(require_unlocked)])
+def set_bio(body: BioIn, db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
+    s.bio_hash = hash_secret(body.secret)
+    db.commit()
+    return {"bio_enabled": True}
+
+
+@router.delete("/bio", status_code=204, dependencies=[Depends(require_unlocked)])
+def delete_bio(db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
+    s.bio_hash = None
+    db.commit()
+    return Response(status_code=204)

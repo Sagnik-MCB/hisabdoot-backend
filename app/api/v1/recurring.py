@@ -1,12 +1,16 @@
-import uuid
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
 from typing import List
 
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+
 from app.core.database import get_db
+from app.core.deps import ensure_unlocked, get_current_user, unlock_state
+from app.core.scope import check_refs, get_owned, q
+from app.core.security import new_id
 from app.models.recurring import RecurringEntry
-from app.schemas.recurring import RecurringCreate, RecurringUpdate, RecurringOut
-from app.services.calc import today_str, add_days, add_month, mk_of, days_in
+from app.models.user import User
+from app.schemas.recurring import RecurringCreate, RecurringOut, RecurringUpdate
+from app.services.calc import add_days, add_month, days_in, get_plan, mk_of, run_checks, today_str
 
 router = APIRouter(prefix="/recurring", tags=["recurring"])
 
@@ -32,58 +36,73 @@ def next_due(r: RecurringEntry) -> str:
     return d
 
 
+def _out(r: RecurringEntry) -> RecurringOut:
+    return RecurringOut(**{c.name: getattr(r, c.name) for c in RecurringEntry.__table__.columns
+                           if c.name in RecurringOut.model_fields},
+                        next_due=next_due(r))
+
+
 @router.get("", response_model=List[RecurringOut])
-def list_recurring(db: Session = Depends(get_db)):
-    recs = db.query(RecurringEntry).all()
-    return [RecurringOut(**{c.name: getattr(r, c.name) for c in RecurringEntry.__table__.columns},
-                         next_due=next_due(r)) for r in recs]
+def list_recurring(inc_hidden: bool = False, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    if inc_hidden:
+        ensure_unlocked(unlocked)
+    qq = q(db, RecurringEntry, user)
+    if not inc_hidden:
+        qq = qq.filter(RecurringEntry.hidden == False)  # noqa: E712
+    return [_out(r) for r in qq.all()]
 
 
 @router.post("", response_model=RecurringOut, status_code=201)
-def create_recurring(body: RecurringCreate, db: Session = Depends(get_db)):
+def create_recurring(body: RecurringCreate, db: Session = Depends(get_db),
+                     user: User = Depends(get_current_user)):
+    check_refs(db, user, cat=body.cat, acc=body.acc)
     r = RecurringEntry(
-        id=body.id or str(uuid.uuid4())[:8],
+        id=new_id(), user_id=user.id,
         type=body.type, name=body.name, amt=body.amt, freq=body.freq,
         start=body.start, last=body.last or "",
         cat=body.cat, acc=body.acc, item_name=body.item_name,
         hidden=body.hidden, active=body.active,
     )
     db.add(r); db.commit(); db.refresh(r)
-    return RecurringOut(**{c.name: getattr(r, c.name) for c in RecurringEntry.__table__.columns},
-                        next_due=next_due(r))
+    return _out(r)
+
+
+def _owned(db, user, rec_id, unlocked) -> RecurringEntry:
+    r = get_owned(db, RecurringEntry, rec_id, user)
+    if r.hidden:
+        ensure_unlocked(unlocked)
+    return r
 
 
 @router.put("/{rec_id}", response_model=RecurringOut)
-def update_recurring(rec_id: str, body: RecurringUpdate, db: Session = Depends(get_db)):
-    r = db.query(RecurringEntry).filter(RecurringEntry.id == rec_id).first()
-    if not r:
-        raise HTTPException(404)
-    for k, v in body.model_dump(exclude_none=True).items():
+def update_recurring(rec_id: str, body: RecurringUpdate, db: Session = Depends(get_db),
+                     user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    r = _owned(db, user, rec_id, unlocked)
+    data = body.model_dump(exclude_none=True)
+    check_refs(db, user, cat=data.get("cat"), acc=data.get("acc"))
+    for k, v in data.items():
         setattr(r, k, v)
     db.commit(); db.refresh(r)
-    return RecurringOut(**{c.name: getattr(r, c.name) for c in RecurringEntry.__table__.columns},
-                        next_due=next_due(r))
+    return _out(r)
 
 
 @router.delete("/{rec_id}", status_code=204)
-def delete_recurring(rec_id: str, db: Session = Depends(get_db)):
-    r = db.query(RecurringEntry).filter(RecurringEntry.id == rec_id).first()
-    if not r:
-        raise HTTPException(404)
+def delete_recurring(rec_id: str, db: Session = Depends(get_db),
+                     user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    r = _owned(db, user, rec_id, unlocked)
     db.delete(r); db.commit()
 
 
 @router.post("/post-due")
-def post_due_entries(db: Session = Depends(get_db)):
-    """Post all due recurring entries up to today."""
-    import uuid as _uuid
+def post_due_entries(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Post all of this user's due recurring entries up to today."""
     from app.models.transaction import Transaction
-    from app.models.plan import MonthlyPlan, PlanItem
-    from app.services.calc import run_checks, formula_es
 
     td = today_str()
     posted = []
-    for r in db.query(RecurringEntry).filter(RecurringEntry.active == True).all():  # noqa
+    months = {mk_of(td)}
+    for r in q(db, RecurringEntry, user).filter(RecurringEntry.active == True).all():  # noqa: E712
         unit, step = FREQ_STEP.get(r.freq, ("m", 1))
         k = 0
         while True:
@@ -96,29 +115,29 @@ def post_due_entries(db: Session = Depends(get_db)):
             if d > td:
                 break
             if d <= (r.last or ""):
-                k += 1; continue
-            # Find matching plan item
+                k += 1
+                continue
             item_id = None
             if r.type == "expense" and r.item_name:
-                plan = db.query(MonthlyPlan).filter(
-                    MonthlyPlan.month_key == mk_of(d)).first()
+                plan = get_plan(db, user.id, mk_of(d))
                 if plan:
                     it = next((i for i in plan.items
                                if not i.removed and i.name == r.item_name), None)
                     if it:
                         item_id = it.id
-            t = Transaction(
-                id=str(_uuid.uuid4())[:8],
+            db.add(Transaction(
+                id=new_id(), user_id=user.id,
                 type=r.type, amt=r.amt, date=d, time="09:00",
-                cat=r.cat, sub="", acc=r.acc,
+                cat=r.cat, sub=None, acc=r.acc,
                 item_id=item_id, note=r.name, tags=["recurring"],
                 hidden=r.hidden, rec_id=r.id,
-            )
-            db.add(t)
+                oneoff=False, pre_plan=False,
+            ))
             r.last = d
             posted.append(r.name)
+            months.add(mk_of(d))
             k += 1
     db.commit()
-    for mk in {mk_of(td)}:
-        run_checks(db, mk)
+    for mk in sorted(months):
+        run_checks(db, user.id, mk)
     return {"posted": posted}

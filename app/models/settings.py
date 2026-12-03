@@ -1,12 +1,14 @@
-from sqlalchemy import Column, String, Integer, Boolean, JSON
+from sqlalchemy import BigInteger, Column, String, Integer, Boolean, JSON, Text
 from app.core.database import Base
+from app.models.user import user_fk
 
 
 class AppSettings(Base):
-    """Single-row table (id='main') for all app settings."""
+    """One row per user (legacy row id='main' belongs to the first registered user)."""
     __tablename__ = "app_settings"
 
-    id = Column(String, primary_key=True, default="main")
+    id = Column(String, primary_key=True)
+    user_id = user_fk(unique=True)
     theme = Column(String, default="auto")          # auto|light|dark
     # Security
     pw_hash = Column(String, default="")
@@ -17,7 +19,18 @@ class AppSettings(Base):
     finger = Column(Boolean, default=True)
     face = Column(Boolean, default=True)
     fails = Column(Integer, default=0)
-    locked_until = Column(Integer, default=0)       # epoch ms
+    locked_until = Column(BigInteger, default=0)    # epoch ms (BIGINT: ms overflow INTEGER)
+    # Recovery key rotation (prepare -> commit)
+    pending_recovery_hash = Column(String, nullable=True)
+    pending_recovery_id = Column(String, nullable=True)
+    # Biometric unlock: Argon2id hash of a random device secret
+    bio_hash = Column(String, nullable=True)
+    # HIS-18 envelope encryption material (base64; server never sees the DEK)
+    kdf_iter = Column(Integer, nullable=True)
+    salt_pw = Column(Text, nullable=True)
+    wrapped_dek_pw = Column(Text, nullable=True)
+    salt_rk = Column(Text, nullable=True)
+    wrapped_dek_rk = Column(Text, nullable=True)
     # Reminders
     rem_count = Column(Integer, default=10)
     rem_start = Column(String, default="21:00")

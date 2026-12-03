@@ -1,41 +1,49 @@
-import uuid
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
 from typing import List
 
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+
 from app.core.database import get_db
+from app.core.deps import get_current_user
+from app.core.errors import ApiError
+from app.core.scope import get_owned, q
+from app.core.security import new_id
 from app.models.account import Account
-from app.schemas.account import AccountCreate, AccountUpdate, AccountOut
+from app.models.recurring import RecurringEntry
+from app.models.transaction import Transaction
+from app.models.user import User
+from app.schemas.account import AccountCreate, AccountOut, AccountUpdate
 from app.services.calc import account_balance
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
 
 
 def _out(acc: Account, db: Session) -> AccountOut:
-    return AccountOut(
-        id=acc.id, name=acc.name, type=acc.type,
-        opening=acc.opening, balance=account_balance(db, acc.id)
-    )
+    return AccountOut(id=acc.id, name=acc.name, type=acc.type, opening=acc.opening,
+                      active=acc.active is not False, sort_order=acc.sort_order or 0,
+                      balance=account_balance(db, acc.user_id, acc.id))
 
 
 @router.get("", response_model=List[AccountOut])
-def list_accounts(db: Session = Depends(get_db)):
-    return [_out(a, db) for a in db.query(Account).order_by(Account.sort_order).all()]
+def list_accounts(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return [_out(a, db) for a in q(db, Account, user).order_by(Account.sort_order).all()]
 
 
 @router.post("", response_model=AccountOut, status_code=201)
-def create_account(body: AccountCreate, db: Session = Depends(get_db)):
-    acc = Account(id=body.id or str(uuid.uuid4())[:8],
-                  name=body.name, type=body.type, opening=body.opening)
+def create_account(body: AccountCreate, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    n = q(db, Account, user).count()
+    acc = Account(id=new_id(), user_id=user.id, name=body.name, type=body.type,
+                  opening=body.opening, sort_order=n, active=True)
     db.add(acc); db.commit(); db.refresh(acc)
     return _out(acc, db)
 
 
 @router.put("/{acc_id}", response_model=AccountOut)
-def update_account(acc_id: str, body: AccountUpdate, db: Session = Depends(get_db)):
-    acc = db.query(Account).filter(Account.id == acc_id).first()
-    if not acc:
-        raise HTTPException(404)
+@router.patch("/{acc_id}", response_model=AccountOut)
+def update_account(acc_id: str, body: AccountUpdate, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    acc = get_owned(db, Account, acc_id, user)
     for k, v in body.model_dump(exclude_none=True).items():
         setattr(acc, k, v)
     db.commit(); db.refresh(acc)
@@ -43,8 +51,11 @@ def update_account(acc_id: str, body: AccountUpdate, db: Session = Depends(get_d
 
 
 @router.delete("/{acc_id}", status_code=204)
-def delete_account(acc_id: str, db: Session = Depends(get_db)):
-    acc = db.query(Account).filter(Account.id == acc_id).first()
-    if not acc:
-        raise HTTPException(404)
+def delete_account(acc_id: str, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    acc = get_owned(db, Account, acc_id, user)
+    used = (q(db, Transaction, user).filter((Transaction.acc == acc_id) | (Transaction.to_acc == acc_id)).count()
+            + q(db, RecurringEntry, user).filter(RecurringEntry.acc == acc_id).count())
+    if used:
+        raise ApiError(409, "account_in_use", count=used)
     db.delete(acc); db.commit()

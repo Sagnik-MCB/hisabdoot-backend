@@ -1,11 +1,13 @@
 from sqlalchemy import Column, String, Integer, Boolean, ForeignKey
 from app.core.database import Base
+from app.models.user import user_fk
 
 
 class RecurringEntry(Base):
     __tablename__ = "recurring_entries"
 
     id = Column(String, primary_key=True)
+    user_id = user_fk()
     type = Column(String, nullable=False)       # income|expense
     name = Column(String, nullable=False)
     amt = Column(Integer, nullable=False)       # paise

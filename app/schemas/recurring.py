@@ -16,7 +16,7 @@ class RecurringBase(BaseModel):
 
 
 class RecurringCreate(RecurringBase):
-    id: Optional[str] = None
+    id: Optional[str] = None   # ignored: the server always generates uuid4().hex
     last: str = ""
 
 

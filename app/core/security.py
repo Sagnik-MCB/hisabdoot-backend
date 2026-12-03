@@ -1,57 +1,157 @@
+"""Hashing + token helpers.
+
+* Login passwords, app password, pattern, recovery key, bio secret: Argon2id.
+* Legacy app hashes (prototype scheme sha256("hisabdoot|" + value)) still verify and are
+  re-hashed to Argon2id on the first successful verify.
+* JWTs: access (typ=access, 15 min) and unlock (typ=unlock, 600 s).
+* Refresh tokens: opaque random strings, stored as SHA-256 (high entropy, so a fast hash is fine).
+"""
 import hashlib
+import hmac
+import re
 import secrets
-import base64
-from datetime import datetime, timedelta
-from typing import Optional
-from jose import JWTError, jwt
-from passlib.context import CryptContext
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Tuple
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from jose import ExpiredSignatureError, JWTError, jwt
+
 from .config import settings
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# OWASP minimum recommended Argon2id parameters (m=19 MiB, t=2, p=1).
+_ph = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
+
+_LEGACY_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+def new_id() -> str:
+    return uuid.uuid4().hex
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ── Argon2id ──────────────────────────────────────────────────────────────────
+
+def hash_secret(value: str) -> str:
+    return _ph.hash(value)
+
+
+def verify_secret(value: str, stored: str) -> Tuple[bool, bool]:
+    """Return (ok, needs_rehash). Never raises."""
+    if not stored or value is None:
+        return False, False
+    try:
+        ok = _ph.verify(stored, value)
+        return ok, _ph.check_needs_rehash(stored)
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        return False, False
+
+
+# Login password (users table)
 def hash_password(password: str) -> str:
-    """Hash password with bcrypt."""
-    return pwd_context.hash(password)
+    return hash_secret(password)
 
 
 def verify_password(plain: str, hashed: str) -> bool:
-    return pwd_context.verify(plain, hashed)
+    return verify_secret(plain, hashed)[0]
 
 
-def hash_app_pin(value: str) -> str:
-    """SHA-256 hash prefixed with app salt (mirrors the prototype's hashStr)."""
+_DUMMY_HASH = None
+
+
+def dummy_verify() -> None:
+    """Spend the same time as a real verify (user enumeration hardening)."""
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_secret("dummy-password-for-timing")
+    verify_secret("not-the-password", _DUMMY_HASH)
+
+
+# ── app password / pattern / recovery key (settings row) ─────────────────────
+
+def legacy_hash_app_pin(value: str) -> str:
+    """Prototype scheme: SHA-256 of 'hisabdoot|' + value."""
     return hashlib.sha256(f"hisabdoot|{value}".encode()).hexdigest()
 
 
-def verify_app_pin(value: str, stored_hash: str) -> bool:
-    return hash_app_pin(value) == stored_hash
+def is_legacy_hash(stored: str) -> bool:
+    return bool(stored) and bool(_LEGACY_RE.match(stored))
+
+
+def verify_app_secret(value: str, stored: str, legacy_value: Optional[str] = None) -> Tuple[bool, bool]:
+    """Verify an app secret against Argon2id or the legacy SHA-256 scheme.
+
+    `legacy_value` is the representation the legacy scheme hashed (e.g. 0-indexed pattern).
+    Returns (ok, needs_rehash)."""
+    if not stored:
+        return False, False
+    if is_legacy_hash(stored):
+        lv = value if legacy_value is None else legacy_value
+        ok = hmac.compare_digest(legacy_hash_app_pin(lv), stored)
+        return ok, ok
+    return verify_secret(value, stored)
+
+
+def normalize_recovery_key(key: str) -> str:
+    return re.sub(r"[\s\-]", "", key or "").upper()
+
+
+def pattern_legacy_value(pattern: str) -> str:
+    """Legacy prototype stored the pattern 0-indexed ("12369" -> "01258")."""
+    return "".join(str(int(c) - 1) for c in pattern if c.isdigit())
 
 
 def new_recovery_key() -> str:
-    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 32 symbols -> no modulo bias
     raw = secrets.token_bytes(16)
-    s = ""
-    for i, v in enumerate(raw):
-        s += alphabet[v % len(alphabet)]
-        if i % 4 == 3 and i < 15:
-            s += "-"
-    return s
+    chars = [alphabet[b % len(alphabet)] for b in raw]
+    return "-".join("".join(chars[i:i + 4]) for i in range(0, 16, 4))
 
 
-def new_salt() -> str:
-    return base64.b64encode(secrets.token_bytes(16)).decode()
+# ── refresh tokens ───────────────────────────────────────────────────────────
+
+def new_refresh_token() -> str:
+    return secrets.token_urlsafe(48)
 
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
-    to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
-    to_encode.update({"exp": expire})
-    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+def hash_refresh_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
-def decode_token(token: str) -> Optional[dict]:
+# ── JWT ───────────────────────────────────────────────────────────────────────
+
+def create_token(sub: str, typ: str, ttl: timedelta, **claims) -> str:
+    now = utcnow()
+    payload = {"sub": sub, "typ": typ, "iat": int(now.timestamp()),
+               "exp": int((now + ttl).timestamp()), "jti": secrets.token_hex(8), **claims}
+    return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+
+
+def create_access_token(user_id: str, token_version: int = 0) -> str:
+    return create_token(user_id, "access", timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+                        tv=token_version)
+
+
+def create_unlock_token(user_id: str) -> str:
+    return create_token(user_id, "unlock", timedelta(seconds=settings.UNLOCK_TOKEN_SECONDS))
+
+
+class TokenExpired(Exception):
+    pass
+
+
+def decode_token(token: str, typ: Optional[str] = None) -> Optional[dict]:
+    """Decode a JWT. Raises TokenExpired when expired; returns None when invalid."""
     try:
-        return jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        data = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+    except ExpiredSignatureError:
+        raise TokenExpired()
     except JWTError:
         return None
+    if typ and data.get("typ") != typ:
+        return None
+    return data

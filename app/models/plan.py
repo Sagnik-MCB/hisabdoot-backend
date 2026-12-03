@@ -1,13 +1,16 @@
-from sqlalchemy import Column, String, Integer, Boolean, ForeignKey, JSON, Float
+from sqlalchemy import Column, String, Integer, Boolean, ForeignKey, JSON, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 from app.core.database import Base
+from app.models.user import user_fk
 
 
 class MonthlyPlan(Base):
     __tablename__ = "monthly_plans"
+    __table_args__ = (UniqueConstraint("user_id", "month_key", name="uq_monthly_plans_user_month"),)
 
     id = Column(String, primary_key=True)
-    month_key = Column(String, nullable=False, unique=True)  # "YYYY-MM"
+    user_id = user_fk()
+    month_key = Column(String, nullable=False)  # "YYYY-MM", unique per user
     M = Column(Integer, nullable=False)   # money in hand, paise
     saved_at = Column(String, nullable=False)  # ISO date string
     closed_date = Column(String, nullable=True)
@@ -30,6 +33,7 @@ class PlanItem(Base):
     __tablename__ = "plan_items"
 
     id = Column(String, primary_key=True)
+    user_id = user_fk()
     plan_id = Column(String, ForeignKey("monthly_plans.id"), nullable=False)
     name = Column(String, nullable=False)
     E = Column(Integer, nullable=False)         # estimate, paise
@@ -42,6 +46,9 @@ class PlanItem(Base):
     removed = Column(Boolean, default=False)
     sort_order = Column(Integer, default=0)
     alerted = Column(JSON, default=dict)        # {itemId:status -> 1}
+    # HIS-18: client-side encrypted fields (base64, server never decrypts)
+    enc_name = Column(Text, nullable=True)
+    enc_note = Column(Text, nullable=True)
 
     plan = relationship("MonthlyPlan", back_populates="items")
 
@@ -50,6 +57,7 @@ class PlanChange(Base):
     __tablename__ = "plan_changes"
 
     id = Column(String, primary_key=True)
+    user_id = user_fk()
     plan_id = Column(String, ForeignKey("monthly_plans.id"), nullable=False)
     key = Column(String, nullable=False)        # "i:<itemId>" or "t:<txnId>"
     amt = Column(Integer, nullable=False)       # paise, signed
@@ -67,6 +75,7 @@ class ExceededRecord(Base):
     __tablename__ = "exceeded_records"
 
     id = Column(String, primary_key=True)
+    user_id = user_fk()
     plan_id = Column(String, ForeignKey("monthly_plans.id"), nullable=False)
     item_id = Column(String, nullable=False)
     name = Column(String, nullable=False)
@@ -83,9 +92,10 @@ class Alert(Base):
     __tablename__ = "alerts"
 
     id = Column(String, primary_key=True)
+    user_id = user_fk()
     plan_id = Column(String, ForeignKey("monthly_plans.id"), nullable=False)
     item_id = Column(String, nullable=False)
-    level = Column(String, nullable=False)  # Watch|Critical|Exceeded
+    level = Column(String, nullable=False)  # Overspend Risk|Watch|Critical|Exceeded
     date = Column(String, nullable=False)
     read = Column(Boolean, default=False)
 

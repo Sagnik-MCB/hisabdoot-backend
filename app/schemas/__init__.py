@@ -7,5 +7,5 @@ from .plan import (MonthlyPlanCreate, MonthlyPlanOut, PlanItemCreate, PlanItemUp
 from .recurring import RecurringCreate, RecurringUpdate, RecurringOut
 from .contact import ContactCreate, ContactUpdate, ContactOut, ShareHistoryOut
 from .settings import SettingsOut, SecurityUpdate, RemindersUpdate
-from .auth import TokenResponse, UnlockRequest
+from .auth import RegisterIn, LoginIn, RefreshIn, AuthOut, TokenPair, UserOut
 from .report import ReportPeriod, ReportData
