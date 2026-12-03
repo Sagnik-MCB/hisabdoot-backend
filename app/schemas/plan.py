@@ -88,7 +88,7 @@ class AlertOut(BaseModel):
 class MonthlyPlanCreate(BaseModel):
     month_key: str
     M: int
-    items: List[PlanItemCreate] = []
+    items: List[PlanItemCreate]
 
 
 class MonthlyPlanOut(BaseModel):

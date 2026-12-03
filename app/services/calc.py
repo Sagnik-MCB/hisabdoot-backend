@@ -185,8 +185,10 @@ def item_stats(db: Session, mk: str, item: PlanItem, today: Optional[str] = None
         status = "Completed"
     elif pct >= 0.9:
         status = "Critical"
-    elif pct >= 0.75 or F > item.E + 0.5:
+    elif pct >= 0.75:
         status = "Watch"
+    elif round(F) > item.E:
+        status = "Overspend Risk"
     else:
         status = "Safe"
 
@@ -342,7 +344,7 @@ def run_checks(db: Session, mk: str, prev_es: Optional[int] = None,
         if it.removed:
             continue
         s = item_stats(db, mk, it, td)
-        for level in ("Watch", "Critical", "Exceeded"):
+        for level in ("Overspend Risk", "Watch", "Critical", "Exceeded"):
             if s["status"] == level or (level == "Exceeded" and s["X"] > it.E):
                 k = f"{it.id}:{level}"
                 if k not in alerted:
