@@ -42,38 +42,41 @@ async def seed_defaults():
     db: Session = SessionLocal()
     try:
         if db.query(Category).count() == 0:
+            # Exact order and IDs from the prototype (core.ts baseData)
             default_cats = [
-                ("travel_off","Travel Official","✈️","expense"),
-                ("travel_un","Travel Unofficial","🛺","expense"),
-                ("milk","Milk","🥛","expense"),
-                ("food","Daily Exp.","🧾","expense"),
-                ("blinkit","Blinkit","🛒","expense"),
-                ("shopping","Shopping","🛍️","expense"),
-                ("rent","House Rent","🏠","expense"),
-                ("electric","Electric Bill","💡","expense"),
-                ("medicines","Medicines","💊","expense"),
-                ("mobile","Mobile & internet","📱","expense"),
-                ("fiber","Jio Fiber","📶","expense"),
-                ("saavn","Jio Saavan","🎵","expense"),
-                ("netflix","Netflix","🎬","expense"),
-                ("google","Google Subs","☁️","expense"),
-                ("pocketfm","Pocket FM","🎧","expense"),
-                ("repair","Appliances Repair","🔧","expense"),
-                ("food_extra","Extra Food","🍽️","expense"),
-                ("transport","Transport","🚆","expense"),
-                ("star","Star Health","🩺","expense"),
-                ("lic","LIC","🛡️","expense"),
-                ("zoom","Zoom","🎥","expense"),
-                ("claude_ai","Claude","🤖","expense"),
-                ("maa","Maa","❤️","expense"),
-                ("nogra","Nogra Phela","🗑️","expense"),
-                ("jhee","Jhee","🧹","expense"),
-                ("chira","Chira","🥣","expense"),
-                ("salary","Salary","💼","income"),
-                ("others","Others","➕","income"),
+                # ── expense (26) ───────────────────────────────────────────
+                ("travel_off", "Travel Official",   "✈️",  "expense",  0),
+                ("travel_un",  "Travel Unofficial", "🛺",  "expense",  1),
+                ("milk",       "Milk",              "🥛",  "expense",  2),
+                ("chira",      "Chira",             "🥣",  "expense",  3),
+                ("maa",        "Maa",               "❤️",  "expense",  4),
+                ("mobile",     "Mobile Recharge",   "📱",  "expense",  5),
+                ("pocketfm",   "Pocket FM",         "🎧",  "expense",  6),
+                ("google",     "Google Subs",       "☁️",  "expense",  7),
+                ("fiber",      "Jio Fiber",         "📶",  "expense",  8),
+                ("medicines",  "Medicines",         "💊",  "expense",  9),
+                ("saavn",      "Jio Saavan",        "🎵",  "expense", 10),
+                ("netflix",    "Netflix",           "🎬",  "expense", 11),
+                ("blinkit",    "Blinkit",           "🛒",  "expense", 12),
+                ("rent",       "House Rent",        "🏠",  "expense", 13),
+                ("electric",   "Electric Bill",     "💡",  "expense", 14),
+                ("nogra",      "Nogra Phela",       "🗑️",  "expense", 15),
+                ("jhee",       "Jhee",              "🧹",  "expense", 16),
+                ("rail",       "Railways",          "🚆",  "expense", 17),
+                ("claude",     "Claude",            "🤖",  "expense", 18),
+                ("daily",      "Daily Exp.",        "🧾",  "expense", 19),
+                ("repair",     "Appliances Repair", "🔧",  "expense", 20),
+                ("shopping",   "Shopping",          "🛍️",  "expense", 21),
+                ("food",       "Extra Food",        "🍽️",  "expense", 22),
+                ("zoom",       "Zoom",              "🎥",  "expense", 23),
+                ("star",       "Star Health",       "🩺",  "expense", 24),
+                ("lic",        "LIC",               "🛡️",  "expense", 25),
+                # ── income (2) ─────────────────────────────────────────────
+                ("salary",     "Salary",            "💼",  "income",   0),
+                ("others",     "Others",            "➕",  "income",   1),
             ]
-            for i, (cid, name, icon, kind) in enumerate(default_cats):
-                db.add(Category(id=cid, name=name, icon=icon, kind=kind, sort_order=i))
+            for cid, name, icon, kind, sort_order in default_cats:
+                db.add(Category(id=cid, name=name, icon=icon, kind=kind, sort_order=sort_order))
         if db.query(Account).count() == 0:
             default_accounts = [
                 ("bank","Bank","bank"),
