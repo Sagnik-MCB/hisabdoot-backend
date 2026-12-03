@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import Body, APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from typing import Optional
 
@@ -66,18 +66,18 @@ def update_security(body: SecurityUpdate, db: Session = Depends(get_db)):
 
 
 @router.post("/change-password")
-def change_password(current: str, new_pw: str, db: Session = Depends(get_db)):
+def change_password(current_password: str = Body(...), new_password: str = Body(...), db: Session = Depends(get_db)):
     s = get_settings(db)
-    if s.pw_hash and not verify_app_pin(current, s.pw_hash):
+    if s.pw_hash and not verify_app_pin(current_password, s.pw_hash):
         raise HTTPException(401, detail="Current password incorrect")
     s.salt = new_salt()
-    s.pw_hash = hash_app_pin(new_pw)
+    s.pw_hash = hash_app_pin(new_password)
     db.commit()
     return {"ok": True}
 
 
 @router.post("/set-pattern")
-def set_pattern(pattern: str, db: Session = Depends(get_db)):
+def set_pattern(pattern: str = Body(..., embed=True), db: Session = Depends(get_db)):
     s = get_settings(db)
     # pattern is digit string "03678", normalise to 0-indexed
     normalised = "".join(str(int(c) - 1) for c in pattern if c.isdigit())
@@ -96,7 +96,7 @@ def create_recovery_key(db: Session = Depends(get_db)):
 
 
 @router.post("/unlock")
-def unlock(credential: str, type: str = "password", db: Session = Depends(get_db)):
+def unlock(credential: str = Body(...), type: str = Body("password"), db: Session = Depends(get_db)):
     """Verify password or pattern. Returns 200 if valid."""
     s = get_settings(db)
     from app.services.calc import today_str
@@ -143,10 +143,32 @@ def update_last_choice(choices: dict, db: Session = Depends(get_db)):
 
 
 @router.post("/onboard")
-def onboard(password: str, db: Session = Depends(get_db)):
+def onboard(password: str = Body(..., embed=True), db: Session = Depends(get_db)):
     s = get_settings(db)
     s.pw_hash = hash_app_pin(password)
     s.salt = new_salt()
     s.onboarded = True
     db.commit()
     return _out(s)
+
+
+@router.post("/reset-password")
+def reset_password(recovery_key: str = Body(...), new_password: str = Body(...), db: Session = Depends(get_db)):
+    s = get_settings(db)
+    import time
+    if s.locked_until and s.locked_until > int(time.time() * 1000):
+        raise HTTPException(429, detail="Too many attempts")
+    if not s.recovery_hash or not verify_app_pin(recovery_key.replace("-", "").upper(), s.recovery_hash):
+        s.fails = (s.fails or 0) + 1
+        if s.fails >= 3:
+            s.locked_until = int(time.time() * 1000) + min(600, 30 * 2 ** min(s.fails - 3, 5)) * 1000
+        db.commit()
+        raise HTTPException(401, detail="Invalid recovery key")
+    if not new_password:
+        raise HTTPException(422, detail="Password required")
+    s.pw_hash = hash_app_pin(new_password)
+    s.salt = new_salt()
+    s.fails = 0
+    s.locked_until = 0
+    db.commit()
+    return {"ok": True}

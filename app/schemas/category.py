@@ -31,6 +31,7 @@ class CategoryCreate(CategoryBase):
 
 
 class CategoryUpdate(BaseModel):
+    kind: Optional[str] = None
     name: Optional[str] = None
     icon: Optional[str] = None
 

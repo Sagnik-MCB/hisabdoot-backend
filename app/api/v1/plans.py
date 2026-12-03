@@ -192,3 +192,19 @@ def close_month(mk: str, db: Session = Depends(get_db)):
     plan.closed_actual = sum(spent(db, mk, it.id) for it in plan.items)
     db.commit()
     return _plan_out(plan, db)
+
+
+@router.patch("/{mk}", response_model=MonthlyPlanOut)
+def update_plan(mk: str, body: dict, db: Session = Depends(get_db)):
+    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
+    if not plan:
+        raise HTTPException(404)
+    if plan.closed_date:
+        raise HTTPException(400, detail="Month already closed")
+    if "M" in body:
+        if type(body["M"]) is not int or body["M"] < 0:
+            raise HTTPException(422, detail="Invalid income")
+        plan.M = body["M"]
+    db.commit()
+    run_checks(db, mk)
+    return _plan_out(plan, db)
