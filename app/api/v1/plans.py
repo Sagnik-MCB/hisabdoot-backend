@@ -1,210 +1,267 @@
-import uuid
-from fastapi import APIRouter, Depends, HTTPException
+from typing import List
+
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
-from typing import List, Optional
 
 from app.core.database import get_db
+from app.core.deps import ensure_unlocked, get_current_user, unlock_state
+from app.core.errors import ApiError
+from app.core.scope import q
+from app.core.security import new_id
 from app.models.plan import MonthlyPlan, PlanItem
-from app.schemas.plan import (MonthlyPlanCreate, MonthlyPlanOut, PlanItemCreate,
-                               PlanItemUpdate, PlanItemOut, PlanChangeOut,
-                               ExceededRecordOut, AlertOut, ApproveRequest)
-from app.services.calc import (item_stats, forecast_es, formula_es, approved_es,
-                                 start_es, pending_list, approve, run_checks,
-                                 mk_of, today_str, days_in, spent, m_label)
+from app.models.transaction import Transaction
+from app.models.user import User
+from app.schemas.plan import (AlertOut, ApproveRequest, ExceededRecordOut, MonthlyPlanCreate,
+                              MonthlyPlanOut, PlanChangeOut, PlanItemCreate, PlanItemOut,
+                              PlanItemUpdate)
+from app.services.calc import (approve, approved_es, forecast_es, formula_es, get_plan,
+                               item_stats, pending_list, run_checks, spent, start_es, today_str)
 
 router = APIRouter(prefix="/plans", tags=["plans"])
 
+HIDDEN_PLACEHOLDER = "Hidden item"
 
-def _item_out(db: Session, mk: str, it: PlanItem) -> PlanItemOut:
-    s = item_stats(db, mk, it)
+
+def _today_left(it: PlanItem, s: dict) -> int:
+    """Signed counterpart of `can` (may be negative)."""
+    if it.done:
+        return 0
+    if it.type == "daily":
+        return s["limit"] - s["today_spent"]
+    return s["remaining"]
+
+
+def _item_out(db: Session, user_id: str, mk: str, it: PlanItem) -> PlanItemOut:
+    s = item_stats(db, user_id, mk, it)
     return PlanItemOut(
         id=it.id, name=it.name, E=it.E, plan_e=it.plan_e,
-        type=it.type, due=it.due, done=it.done, done_date=it.done_date,
-        hidden=it.hidden, removed=it.removed,
+        type=it.type, due=it.due, done=bool(it.done), done_date=it.done_date,
+        hidden=bool(it.hidden), removed=bool(it.removed),
+        enc_name=it.enc_name, enc_note=it.enc_note,
         spent=s["X"], today_spent=s["today_spent"], remaining=s["remaining"], limit=s["limit"],
-        can=s["can"], forecast=s["F"], pct=s["pct"], status=s["status"],
+        can=s["can"], today_left=_today_left(it, s),
+        forecast=s["F"], pct=s["pct"], status=s["status"], forecast_over=s["forecast_over"],
     )
 
 
-def _plan_out(plan: MonthlyPlan, db: Session) -> MonthlyPlanOut:
+def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -> MonthlyPlanOut:
+    """Hidden items/changes/alerts/records are omitted unless unlocked (HD-04);
+    all ES figures always include hidden amounts (BR-06)."""
     mk = plan.month_key
-    items = [_item_out(db, mk, it) for it in plan.items if not it.removed]
+    vis = lambda hidden: show_hidden or not hidden  # noqa: E731
+    hidden_ids = {it.id for it in plan.items if it.hidden}
+    pending = pending_list(db, user_id, mk)
     return MonthlyPlanOut(
         id=plan.id, month_key=mk, M=plan.M, saved_at=plan.saved_at,
         closed_date=plan.closed_date,
         closed_start_es=plan.closed_start_es, closed_end_es=plan.closed_end_es,
         closed_estimates=plan.closed_estimates, closed_actual=plan.closed_actual,
-        items=items,
+        items=[_item_out(db, user_id, mk, it) for it in plan.items
+               if not it.removed and vis(it.hidden)],
         changes=[PlanChangeOut(id=c.id, key=c.key, amt=c.amt, cause=c.cause,
-                               item_name=c.item_name or "", hidden=c.hidden,
+                               item_name=c.item_name or "", hidden=bool(c.hidden),
                                date=c.date, approved_at=c.approved_at, after=c.after)
-                 for c in plan.changes],
-        alerts=[AlertOut(id=a.id, item_id=a.item_id, level=a.level,
-                         date=a.date, read=a.read) for a in plan.alerts],
-        exceeded=[ExceededRecordOut(id=e.id, item_id=e.item_id, name=e.name,
-                                    date=e.date, over=e.over, before=e.before,
-                                    after=e.after, hidden=e.hidden, month_key=mk)
-                  for e in plan.exceeded],
-        approved_es=approved_es(plan, db),
-        formula_es=formula_es(db, mk),
-        forecast_es=forecast_es(db, mk),
-        pending_count=len(pending_list(db, mk)),
+                 for c in plan.changes if vis(c.hidden)],
+        alerts=[AlertOut(id=a.id, item_id=a.item_id, level=a.level, date=a.date, read=bool(a.read))
+                for a in plan.alerts if vis(a.item_id in hidden_ids)],
+        exceeded=[ExceededRecordOut(id=e.id, item_id=e.item_id, name=e.name, date=e.date,
+                                    over=e.over, before=e.before, after=e.after,
+                                    hidden=bool(e.hidden), month_key=mk)
+                  for e in plan.exceeded if vis(e.hidden)],
+        start_es=start_es(plan),
+        approved_es=approved_es(plan),
+        formula_es=formula_es(db, user_id, mk),
+        forecast_es=forecast_es(db, user_id, mk),
+        pending_count=len(pending),
+        pending_delta=sum(p["amt"] for p in pending),
     )
+
+
+def _owned_plan(db: Session, user: User, mk: str) -> MonthlyPlan:
+    plan = get_plan(db, user.id, mk)
+    if not plan:
+        raise ApiError(404, f"No plan for {mk}")
+    return plan
+
+
+def _owned_item(db: Session, user: User, plan: MonthlyPlan, item_id: str, unlocked: bool) -> PlanItem:
+    item = q(db, PlanItem, user).filter(PlanItem.id == item_id, PlanItem.plan_id == plan.id).first()
+    if not item:
+        raise ApiError(404, "not_found")
+    if item.hidden:
+        ensure_unlocked(unlocked)
+    return item
 
 
 @router.get("", response_model=List[MonthlyPlanOut])
-def list_plans(db: Session = Depends(get_db)):
-    return [_plan_out(p, db) for p in
-            db.query(MonthlyPlan).order_by(MonthlyPlan.month_key.desc()).all()]
+def list_plans(inc_hidden: bool = False, db: Session = Depends(get_db),
+               user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    if inc_hidden:
+        ensure_unlocked(unlocked)
+    return [_plan_out(p, db, user.id, inc_hidden) for p in
+            q(db, MonthlyPlan, user).order_by(MonthlyPlan.month_key.desc()).all()]
 
 
 @router.get("/{mk}", response_model=MonthlyPlanOut)
-def get_plan(mk: str, db: Session = Depends(get_db)):
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
-    if not plan:
-        raise HTTPException(404, detail=f"No plan for {mk}")
-    return _plan_out(plan, db)
+def get_plan_route(mk: str, inc_hidden: bool = False, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    if inc_hidden:
+        ensure_unlocked(unlocked)
+    return _plan_out(_owned_plan(db, user, mk), db, user.id, inc_hidden)
+
+
+def _item_name(body) -> str:
+    name = (body.name or "").strip()
+    if body.hidden and body.enc_name:
+        return HIDDEN_PLACEHOLDER   # HIS-18: never keep a plaintext copy of an encrypted name
+    if not name:
+        raise ApiError(422, "name_required")
+    return name
 
 
 @router.post("", response_model=MonthlyPlanOut, status_code=201)
-def create_plan(body: MonthlyPlanCreate, db: Session = Depends(get_db)):
-    existing = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == body.month_key).first()
-    if existing:
-        raise HTTPException(400, detail="Plan for this month already exists")
-    plan = MonthlyPlan(
-        id=str(uuid.uuid4())[:8],
-        month_key=body.month_key,
-        M=body.M,
-        saved_at=today_str(),
-    )
+def create_plan(body: MonthlyPlanCreate, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    if get_plan(db, user.id, body.month_key):
+        raise ApiError(400, "Plan for this month already exists")
+    plan = MonthlyPlan(id=new_id(), user_id=user.id, month_key=body.month_key, M=body.M,
+                       saved_at=today_str())
     db.add(plan); db.flush()
     for i, it in enumerate(body.items):
-        item = PlanItem(
-            id=str(uuid.uuid4())[:8], plan_id=plan.id,
-            name=it.name, E=it.E, plan_e=it.E,
-            type=it.type, due=it.due, hidden=it.hidden,
-            sort_order=i,
-        )
-        db.add(item)
-    # Mark existing transactions for this month as pre_plan
-    from app.models.transaction import Transaction
-    db.query(Transaction).filter(Transaction.date.startswith(body.month_key)).update(
-        {"pre_plan": True, "item_id": None}
-    )
+        db.add(PlanItem(id=new_id(), user_id=user.id, plan_id=plan.id, name=_item_name(it),
+                        E=it.E, plan_e=it.E, type=it.type, due=it.due, hidden=it.hidden,
+                        enc_name=it.enc_name, enc_note=it.enc_note, sort_order=i,
+                        done=False, removed=False, alerted={}))
+    # Entries of this month recorded before the plan existed (this user's only)
+    q(db, Transaction, user).filter(Transaction.date.startswith(body.month_key)).update(
+        {"pre_plan": True, "item_id": None}, synchronize_session=False)
     db.commit(); db.refresh(plan)
-    return _plan_out(plan, db)
+    return _plan_out(plan, db, user.id, False)
 
 
 # ── items ─────────────────────────────────────────────────────────────────────
 
 @router.post("/{mk}/items", response_model=PlanItemOut, status_code=201)
-def add_item(mk: str, body: PlanItemCreate, db: Session = Depends(get_db)):
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
-    if not plan:
-        raise HTTPException(404)
-    item = PlanItem(
-        id=str(uuid.uuid4())[:8], plan_id=plan.id,
-        name=body.name, E=body.E, plan_e=None,  # added mid-month
-        type=body.type, due=body.due, hidden=body.hidden,
-        sort_order=len(plan.items),
-    )
+def add_item(mk: str, body: PlanItemCreate, db: Session = Depends(get_db),
+             user: User = Depends(get_current_user)):
+    plan = _owned_plan(db, user, mk)
+    item = PlanItem(id=new_id(), user_id=user.id, plan_id=plan.id, name=_item_name(body),
+                    E=body.E, plan_e=None,  # added mid-month
+                    type=body.type, due=body.due, hidden=body.hidden,
+                    enc_name=body.enc_name, enc_note=body.enc_note,
+                    sort_order=len(plan.items), done=False, removed=False, alerted={})
     db.add(item); db.commit(); db.refresh(item)
-    run_checks(db, mk)
-    return _item_out(db, mk, item)
+    run_checks(db, user.id, mk)
+    return _item_out(db, user.id, mk, item)
 
 
 @router.put("/{mk}/items/{item_id}", response_model=PlanItemOut)
-def update_item(mk: str, item_id: str, body: PlanItemUpdate, db: Session = Depends(get_db)):
-    item = db.query(PlanItem).filter(PlanItem.id == item_id).first()
-    if not item:
-        raise HTTPException(404)
-    for k, v in body.model_dump(exclude_none=True).items():
+@router.patch("/{mk}/items/{item_id}", response_model=PlanItemOut)
+def update_item(mk: str, item_id: str, body: PlanItemUpdate, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    plan = _owned_plan(db, user, mk)
+    item = _owned_item(db, user, plan, item_id, unlocked)
+    data = body.model_dump(exclude_unset=True)
+    data = {k: v for k, v in data.items() if v is not None or k.startswith("enc_")}
+    if "E" in data and data["E"] < 0:
+        raise ApiError(422, "invalid_estimate")
+    if "name" in data and not (data["name"] or "").strip():
+        if item.hidden or data.get("hidden"):
+            data["name"] = HIDDEN_PLACEHOLDER
+        else:
+            data.pop("name")
+    if data.get("enc_name"):
+        data["name"] = HIDDEN_PLACEHOLDER   # HIS-18: hiding wipes the plaintext name
+    for k, v in data.items():
         setattr(item, k, v)
+    if "done" in data:
+        item.done_date = today_str() if item.done else None
     db.commit(); db.refresh(item)
-    run_checks(db, mk)
-    return _item_out(db, mk, item)
+    run_checks(db, user.id, mk)
+    return _item_out(db, user.id, mk, item)
 
 
 @router.post("/{mk}/items/{item_id}/toggle-done")
-def toggle_done(mk: str, item_id: str, db: Session = Depends(get_db)):
-    item = db.query(PlanItem).filter(PlanItem.id == item_id).first()
-    if not item:
-        raise HTTPException(404)
+def toggle_done(mk: str, item_id: str, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    plan = _owned_plan(db, user, mk)
+    item = _owned_item(db, user, plan, item_id, unlocked)
     item.done = not item.done
     item.done_date = today_str() if item.done else None
     db.commit()
-    run_checks(db, mk)
-    pending = pending_list(db, mk)
+    run_checks(db, user.id, mk)
+    pending = [p for p in pending_list(db, user.id, mk) if unlocked or not p["hidden"]]
     return {"done": item.done, "pending": pending}
 
 
 @router.delete("/{mk}/items/{item_id}", status_code=204)
-def remove_item(mk: str, item_id: str, db: Session = Depends(get_db)):
-    item = db.query(PlanItem).filter(PlanItem.id == item_id).first()
-    if not item:
-        raise HTTPException(404)
-    if spent(db, mk, item_id) > 0:
-        raise HTTPException(400, detail="Cannot remove item with spending")
+def remove_item(mk: str, item_id: str, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    plan = _owned_plan(db, user, mk)
+    item = _owned_item(db, user, plan, item_id, unlocked)
+    if spent(db, user.id, mk, item_id) > 0:
+        raise ApiError(400, "Cannot remove item with spending")
     item.removed = True
     db.commit()
-    run_checks(db, mk)
+    run_checks(db, user.id, mk)
 
 
 # ── approvals ─────────────────────────────────────────────────────────────────
 
 @router.get("/{mk}/pending")
-def get_pending(mk: str, db: Session = Depends(get_db)):
-    return pending_list(db, mk)
+def get_pending(mk: str, inc_hidden: bool = False, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    if inc_hidden:
+        ensure_unlocked(unlocked)
+    return [p for p in pending_list(db, user.id, mk) if inc_hidden or not p["hidden"]]
 
 
 @router.post("/{mk}/approve")
-def approve_changes(mk: str, body: ApproveRequest, db: Session = Depends(get_db)):
-    approve(db, body.keys, mk)
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
-    return {"approved_es": approved_es(plan, db) if plan else 0}
+def approve_changes(mk: str, body: ApproveRequest, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    plan = _owned_plan(db, user, mk)
+    hidden_keys = {p["key"] for p in pending_list(db, user.id, mk) if p["hidden"]}
+    if hidden_keys & set(body.keys):
+        ensure_unlocked(unlocked)
+    approve(db, user.id, body.keys, mk)
+    db.refresh(plan)
+    return {"approved_es": approved_es(plan)}
 
 
 # ── close month ───────────────────────────────────────────────────────────────
 
-@router.post("/{mk}/close")
-def close_month(mk: str, db: Session = Depends(get_db)):
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
-    if not plan:
-        raise HTTPException(404)
+@router.post("/{mk}/close", response_model=MonthlyPlanOut)
+def close_month(mk: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    plan = _owned_plan(db, user, mk)
     if plan.closed_date:
-        raise HTTPException(400, detail="Month already closed")
+        raise ApiError(400, "Month already closed")
     td = today_str()
-    # Mark all open items as done
     for it in plan.items:
         if not it.removed and not it.done:
             it.done = True
             it.done_date = td
     db.commit()
-    # Approve all pending
-    pending = pending_list(db, mk)
-    approve(db, [p["key"] for p in pending], mk)
-    # Reload plan
+    approve(db, user.id, [p["key"] for p in pending_list(db, user.id, mk)], mk)
     db.refresh(plan)
     plan.closed_date = td
-    plan.closed_start_es = start_es(plan, db)
-    plan.closed_end_es = approved_es(plan, db)
+    plan.closed_start_es = start_es(plan)
+    plan.closed_end_es = approved_es(plan)
     plan.closed_estimates = sum(it.E for it in plan.items if not it.removed)
-    plan.closed_actual = sum(spent(db, mk, it.id) for it in plan.items)
+    plan.closed_actual = sum(spent(db, user.id, mk, it.id) for it in plan.items)
     db.commit()
-    return _plan_out(plan, db)
+    return _plan_out(plan, db, user.id, False)
 
 
 @router.patch("/{mk}", response_model=MonthlyPlanOut)
-def update_plan(mk: str, body: dict, db: Session = Depends(get_db)):
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
-    if not plan:
-        raise HTTPException(404)
+def update_plan(mk: str, body: dict, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    plan = _owned_plan(db, user, mk)
     if plan.closed_date:
-        raise HTTPException(400, detail="Month already closed")
+        raise ApiError(400, "Month already closed")
     if "M" in body:
         if type(body["M"]) is not int or body["M"] < 0:
-            raise HTTPException(422, detail="Invalid income")
+            raise ApiError(422, "Invalid income")
         plan.M = body["M"]
     db.commit()
-    run_checks(db, mk)
-    return _plan_out(plan, db)
+    run_checks(db, user.id, mk)
+    return _plan_out(plan, db, user.id, False)

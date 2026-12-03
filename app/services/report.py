@@ -9,9 +9,10 @@ from app.models.plan import MonthlyPlan
 from app.schemas.report import ReportPeriod, ReportData, ChartRow
 from app.services.calc import (
     mk_of, today_str, days_in, add_days, add_month,
-    is_hidden, approved_es, formula_es, spent as _spent,
+    approved_es, get_plan, hidden_item_ids, round_half_up,
     MONTHS, d_label, m_label,
 )
+from fractions import Fraction
 
 PAL = ["#08765D","#F4B740","#E45D50","#3B6FD4","#7BD3B1","#8B5CC4","#C2417A","#6B7C86"]
 
@@ -25,8 +26,7 @@ def _range(period: ReportPeriod):
         d = period.date or today_str()
         from datetime import date
         dt = date.fromisoformat(d)
-        w = (dt.weekday() + 1) % 7  # Mon=0 -> Sun start
-        a = add_days(d, -w)
+        a = add_days(d, -dt.weekday())  # Monday-Sunday week (Indian convention)
         b = add_days(a, 6)
         return a, b, f"{d_label(a)} – {_d_full(b)}"
     elif period.kind == "month":
@@ -51,33 +51,33 @@ def _d_full(d: str) -> str:
     return f"{d_label(d)} {d[:4]}"
 
 
-def _cat_name(db, cat_id: Optional[str]) -> str:
-    if not cat_id:
-        return "Other"
-    from app.models.category import Category
-    c = db.query(Category).filter(Category.id == cat_id).first()
-    return c.name if c else "Other"
-
-
-def _acc_name(db, acc_id: Optional[str]) -> str:
-    if not acc_id:
-        return "—"
-    from app.models.account import Account
-    a = db.query(Account).filter(Account.id == acc_id).first()
-    return a.name if a else "—"
-
-
-def build_report_data(db: Session, period: ReportPeriod) -> ReportData:
+def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> ReportData:
     from datetime import date
+    from app.models.account import Account
+    from app.models.category import Category
     inc_hidden = period.inc_hidden
     a, b, label = _range(period)
     td = today_str()
 
+    cat_names = {c.id: c.name for c in db.query(Category).filter(Category.user_id == user_id).all()}
+    acc_names = {x.id: x.name for x in db.query(Account).filter(Account.user_id == user_id).all()}
+    hidden_items = hidden_item_ids(db, user_id)
+
+    def _cat_name(cat_id: Optional[str]) -> str:
+        return cat_names.get(cat_id, "Other") if cat_id else "Other"
+
+    def _acc_name(acc_id: Optional[str]) -> str:
+        return acc_names.get(acc_id, "—") if acc_id else "—"
+
+    def is_hidden(t) -> bool:  # HD-05: hidden flag or linked to a hidden plan item
+        return bool(t.hidden) or (t.item_id in hidden_items)
+
     all_txns = db.query(Transaction).filter(
+        Transaction.user_id == user_id,
         Transaction.date >= a, Transaction.date <= b
     ).order_by(Transaction.date, Transaction.time).all()
 
-    tx = [t for t in all_txns if inc_hidden or not is_hidden(t, db)]
+    tx = [t for t in all_txns if inc_hidden or not is_hidden(t)]
 
     months_range = []
     mk = mk_of(a)
@@ -88,8 +88,8 @@ def build_report_data(db: Session, period: ReportPeriod) -> ReportData:
     inc = sum(t.amt for t in tx if t.type == "income")
     exp = sum(t.amt for t in tx if t.type == "expense")
     bal = inc - exp
-    rate = round((inc - exp) / inc * 100) if inc else None
-    omitted = not inc_hidden and any(is_hidden(t, db) for t in all_txns)
+    rate = round_half_up(Fraction((inc - exp) * 100, inc)) if inc else None
+    omitted = not inc_hidden and any(is_hidden(t) for t in all_txns)
 
     # Group helper
     def group_by(lst, key_fn):
@@ -103,9 +103,9 @@ def build_report_data(db: Session, period: ReportPeriod) -> ReportData:
     ex_txns = [t for t in tx if t.type == "expense"]
     in_txns = [t for t in tx if t.type == "income"]
 
-    cats = group_by(ex_txns, lambda t: _cat_name(db, t.cat))
-    sources = group_by(in_txns, lambda t: _cat_name(db, t.cat))
-    accts = group_by(ex_txns, lambda t: _acc_name(db, t.acc))
+    cats = group_by(ex_txns, lambda t: _cat_name(t.cat))
+    sources = group_by(in_txns, lambda t: _cat_name(t.cat))
+    accts = group_by(ex_txns, lambda t: _acc_name(t.acc))
 
     # Income vs expense bars
     span = (date.fromisoformat(b) - date.fromisoformat(a)).days + 1
@@ -136,38 +136,40 @@ def build_report_data(db: Session, period: ReportPeriod) -> ReportData:
     for i in range(6, -1, -1):
         tmk = add_month(end_mk, -i)
         v = sum(t.amt for t in db.query(Transaction).filter(
+            Transaction.user_id == user_id,
             Transaction.type == "expense",
             Transaction.date.startswith(tmk),
-        ).all() if inc_hidden or not is_hidden(t, db))
+        ).all() if inc_hidden or not is_hidden(t))
         trend.append(ChartRow(k=MONTHS[int(tmk[5:7]) - 1], v=[v]))
 
     # Budget vs actual
     budget: Dict[str, dict] = {}
     for mk_ in months_range:
-        plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk_).first()
+        plan = get_plan(db, user_id, mk_)
         if not plan:
             continue
         for it in plan.items:
             if it.removed or (it.hidden and not inc_hidden):
                 continue
             act = sum(t.amt for t in db.query(Transaction).filter(
+                Transaction.user_id == user_id,
                 Transaction.type == "expense",
                 Transaction.item_id == it.id,
                 Transaction.date.startswith(mk_),
-            ).all() if inc_hidden or not is_hidden(t, db))
+            ).all() if inc_hidden or not is_hidden(t))
             if it.name not in budget:
                 budget[it.name] = {"v": 0, "m": 0}
             budget[it.name]["v"] += act
             budget[it.name]["m"] += it.E
     budget_rows = []
     for name, bv in budget.items():
-        c = "#E45D50" if bv["v"] > bv["m"] else "#F4B740" if bv["v"] >= bv["m"] * 0.75 else "#08765D"
+        c = "#E45D50" if bv["v"] > bv["m"] else "#F4B740" if bv["v"] * 100 >= bv["m"] * 75 else "#08765D"
         budget_rows.append(ChartRow(k=name, v=[bv["v"]], m=bv["m"], c=c))
 
     # Exceeded records
     exceeded = []
     for mk_ in months_range:
-        plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk_).first()
+        plan = get_plan(db, user_id, mk_)
         if not plan:
             continue
         for er in plan.exceeded:
@@ -177,20 +179,20 @@ def build_report_data(db: Session, period: ReportPeriod) -> ReportData:
                              "month_key": mk_})
 
     top5 = sorted(ex_txns, key=lambda t: t.amt, reverse=True)[:5]
-    top = [{"date": t.date, "cat": _cat_name(db, t.cat), "amt": t.amt} for t in top5]
+    top = [{"date": t.date, "cat": _cat_name(t.cat), "amt": t.amt} for t in top5]
 
     # ES
     closing_mk = months_range[-1] if months_range else None
     es = None
     if closing_mk and not omitted:
-        plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == closing_mk).first()
+        plan = get_plan(db, user_id, closing_mk)
         if plan:
-            es = approved_es(plan, db)
+            es = approved_es(plan)
 
     tx_out = [{
         "id": t.id, "type": t.type, "amt": t.amt, "date": t.date, "time": t.time,
-        "cat": _cat_name(db, t.cat), "acc": _acc_name(db, t.acc),
-        "to_acc": _acc_name(db, t.to_acc) if t.to_acc else None,
+        "cat": _cat_name(t.cat), "acc": _acc_name(t.acc),
+        "to_acc": _acc_name(t.to_acc) if t.to_acc else None,
         "note": t.note, "tags": t.tags or [],
     } for t in tx]
 
@@ -205,45 +207,55 @@ def build_report_data(db: Session, period: ReportPeriod) -> ReportData:
 
 
 def _fmt(p: int, sign: bool = False) -> str:
+    """Full Indian-grouped amount: ₹1,23,45,678.50 ; '.00' hidden when paise are zero."""
     neg = p < 0
-    a = abs(p)
-    s = "₹" + f"{a/100:,.2f}".replace(",", "X").replace(".", ",").replace("X", ",")
-    # Indian formatting: re-format
-    rupees = a // 100
-    paise = a % 100
-    if rupees >= 1000:
-        last3 = str(rupees)[-3:]
-        rest = str(rupees)[:-3]
+    a = abs(int(p))
+    rupees, paise = divmod(a, 100)
+    digits = str(rupees)
+    if len(digits) > 3:
+        head, last3 = digits[:-3], digits[-3:]
         groups = []
-        while len(rest) > 2:
-            groups.insert(0, rest[-2:])
-            rest = rest[:-2]
-        if rest:
-            groups.insert(0, rest)
-        formatted = ",".join(groups) + "," + last3
-    else:
-        formatted = str(rupees)
-    s = "₹" + formatted
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            groups.insert(0, head)
+        digits = ",".join(groups) + "," + last3
+    s = "₹" + digits
     if paise:
         s += f".{paise:02d}"
     return ("−" if neg else ("+" if sign and p > 0 else "")) + s
 
 
+def _short_num(num: int, den: int) -> str:
+    """One decimal, half-up, trailing .0 dropped (integer math)."""
+    tenths = round_half_up(Fraction(num * 10, den))
+    whole, frac = divmod(tenths, 10)
+    return f"{whole}" if frac == 0 else f"{whole}.{frac}"
+
+
 def _short(p: int) -> str:
-    r = abs(p) / 100
-    s = "−" if p < 0 else ""
-    if r >= 100000:
-        return s + f"₹{r/100000:.1f}L"
-    elif r >= 1000:
-        return s + f"₹{r/1000:.0f}k" if r >= 10000 else s + f"₹{r/1000:.1f}k"
-    else:
-        return s + f"₹{round(r)}"
+    """Compact amount for AXIS TICKS ONLY (₹950, ₹1.5k, ₹12k, ₹2.5L, ₹1.2Cr)."""
+    a = abs(int(p))
+    sgn = "−" if p < 0 else ""
+    if a >= 100 * 10_000_000:
+        return f"{sgn}₹{_short_num(a, 100 * 10_000_000)}Cr"
+    if a >= 100 * 100_000:
+        return f"{sgn}₹{_short_num(a, 100 * 100_000)}L"
+    if a >= 100 * 10_000:
+        return f"{sgn}₹{round_half_up(Fraction(a, 100 * 1000))}k"
+    if a >= 100 * 1000:
+        return f"{sgn}₹{_short_num(a, 100 * 1000)}k"
+    return f"{sgn}₹{round_half_up(Fraction(a, 100))}"
 
 
-def build_html_report(db: Session, period: ReportPeriod, pages: List[int],
+def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: List[int],
                       hide_amounts: bool, hide_notes: bool) -> str:
-    """Generate a self-contained HTML report exactly like the prototype's buildReport()."""
-    data = build_report_data(db, period)
+    """Generate a self-contained HTML report exactly like the prototype's buildReport().
+
+    HIS-20: tooltips, value labels and the donut centre use the full _fmt amount;
+    _short is reserved for axis ticks."""
+    data = build_report_data(db, user_id, period)
     h = hide_amounts
     m = lambda v: "—" if h else _fmt(v)
 
@@ -267,6 +279,8 @@ def build_html_report(db: Session, period: ReportPeriod, pages: List[int],
         W = 312 / len(rows)
         bw = min(22, (W - 6) / len(series))
         b = '<line class="ax" x1="4" y1="130" x2="316" y2="130"/>'
+        if not h:  # y-axis tick for the scale maximum (compact format is for axis ticks only)
+            b += f'<text class="tx" x="4" y="18">{_short(max_v)}</text>'
         PAL_S = ["#08765D","#F4B740"]
         for i, row in enumerate(rows):
             x0 = 4 + i * W + (W - bw * len(series)) / 2
@@ -274,7 +288,7 @@ def build_html_report(db: Session, period: ReportPeriod, pages: List[int],
                 hh = v / max_v * 108
                 b += (f'<rect x="{x0+j*bw:.1f}" y="{130-hh:.1f}" '
                       f'width="{max(1,bw-1):.1f}" height="{hh:.1f}" rx="2" '
-                      f'fill="{PAL_S[j % len(PAL_S)]}"><title>{esc(row.k)} {_short(v)}</title></rect>')
+                      f'fill="{PAL_S[j % len(PAL_S)]}"><title>{esc(row.k)} {_fmt(v)}</title></rect>')
             if i % max(1, len(rows)//8) == 0:
                 b += f'<text class="tx" x="{4+i*W+W/2:.1f}" y="145" text-anchor="middle">{esc(row.k)}</text>'
         legend = ""
@@ -300,7 +314,7 @@ def build_html_report(db: Session, period: ReportPeriod, pages: List[int],
                         f'stroke-width="24" stroke-dasharray="{l:.2f} {C-l:.2f}" '
                         f'stroke-dashoffset="{-off:.2f}" transform="rotate(-90 70 70)"/>')
             off += l
-        center = "" if h else f'<text class="tx big" x="70" y="75" text-anchor="middle">{_short(tot)}</text>'
+        center = "" if h else f'<text class="tx big" x="70" y="75" text-anchor="middle">{_fmt(tot)}</text>'
         legend = '<div class="legend col">' + "".join(
             f'<span><i style="background:{PAL[i%8]}"></i>{esc(r.k)} <b>{round(r.v[0]/tot*100)}%</b>'
             + ("" if h else f" · {_fmt(r.v[0])}") + "</span>"
@@ -324,7 +338,7 @@ def build_html_report(db: Session, period: ReportPeriod, pages: List[int],
                   f'<title>{esc(r.k)} {_fmt(r.v[0])}</title></circle>'
                   f'<text class="tx" x="{x(i)}" y="134" text-anchor="middle">{esc(r.k)}</text>')
             if not h:
-                b += f'<text class="tx" x="{x(i)}" y="{y(r.v[0])-8}" text-anchor="middle">{_short(r.v[0])}</text>'
+                b += f'<text class="tx" x="{x(i)}" y="{y(r.v[0])-8}" text-anchor="middle">{_fmt(r.v[0])}</text>'
         return f'<svg class="ch" viewBox="0 0 320 140" role="img" aria-label="{esc(label)}">{b}</svg>'
 
     def ch_h(rows, label):

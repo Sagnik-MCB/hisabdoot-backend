@@ -1,26 +1,41 @@
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
-class UnlockRequest(BaseModel):
-    password: Optional[str] = None
-    pattern: Optional[str] = None  # digit string e.g. "03678"
-    recovery_key: Optional[str] = None
-    new_password: Optional[str] = None  # used with recovery_key to reset
+class RegisterIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=256)
+
+    @field_validator("email")
+    @classmethod
+    def _lower(cls, v: str) -> str:
+        return v.strip().lower()
 
 
-class TokenResponse(BaseModel):
+class LoginIn(BaseModel):
+    email: str = Field(max_length=320)
+    password: str = Field(max_length=256)
+
+    @field_validator("email")
+    @classmethod
+    def _lower(cls, v: str) -> str:
+        return v.strip().lower()
+
+
+class RefreshIn(BaseModel):
+    refresh_token: str
+
+
+class UserOut(BaseModel):
+    id: str
+    email: str
+
+
+class TokenPair(BaseModel):
     access_token: str
+    refresh_token: str
     token_type: str = "bearer"
-    unlocked: bool = True
+    expires_in: int
 
 
-class SetupRequest(BaseModel):
-    password: str
-    pattern: Optional[str] = None
-
-
-class OnboardRequest(BaseModel):
-    password: str
-    pattern: Optional[str] = None
-    account_balances: dict  # {accountId: amount_rupees}
+class AuthOut(TokenPair):
+    user: UserOut

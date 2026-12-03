@@ -5,12 +5,13 @@ All amounts are in paise (integer). Dates are ISO strings "YYYY-MM-DD".
 from typing import List, Dict, Optional, Tuple
 from datetime import date, timedelta
 import calendar
-import math
+from fractions import Fraction
 
 from sqlalchemy.orm import Session
 
 from app.models.plan import MonthlyPlan, PlanItem, PlanChange
 from app.models.transaction import Transaction
+from app.core.security import new_id
 
 
 # ── date helpers ──────────────────────────────────────────────────────────────
@@ -44,15 +45,31 @@ def m_label(mk: str) -> str:
     return f"{MONTHS[int(mk[5:7]) - 1]} {mk[:4]}"
 
 
-# ── balance helper ────────────────────────────────────────────────────────────
+# ── rounding ──────────────────────────────────────────────────────────────────
 
-def account_balance(db: Session, acc_id: str, upto: Optional[str] = None) -> int:
+def round_half_up(v) -> int:
+    """Round an int / Fraction to the nearest integer paise, halves away from zero."""
+    f = Fraction(v)
+    if f >= 0:
+        return int((f + Fraction(1, 2)) // 1)
+    return -int((-f + Fraction(1, 2)) // 1)
+
+
+# ── plan / balance helpers (all scoped by user_id) ───────────────────────────
+
+def get_plan(db: Session, user_id: str, mk: str) -> Optional[MonthlyPlan]:
+    return db.query(MonthlyPlan).filter(MonthlyPlan.user_id == user_id,
+                                        MonthlyPlan.month_key == mk).first()
+
+
+def account_balance(db: Session, user_id: str, acc_id: str, upto: Optional[str] = None) -> int:
     from app.models.account import Account
-    acc = db.query(Account).filter(Account.id == acc_id).first()
+    acc = db.query(Account).filter(Account.user_id == user_id, Account.id == acc_id).first()
     if not acc:
         return 0
-    b = acc.opening
-    q = db.query(Transaction)
+    b = acc.opening or 0
+    q = db.query(Transaction).filter(Transaction.user_id == user_id,
+                                     (Transaction.acc == acc_id) | (Transaction.to_acc == acc_id))
     if upto:
         q = q.filter(Transaction.date <= upto)
     for t in q.all():
@@ -68,80 +85,99 @@ def account_balance(db: Session, acc_id: str, upto: Optional[str] = None) -> int
     return b
 
 
-def total_balance(db: Session, upto: Optional[str] = None) -> int:
+def total_balance(db: Session, user_id: str, upto: Optional[str] = None) -> int:
     from app.models.account import Account
-    return sum(account_balance(db, a.id, upto) for a in db.query(Account).all())
+    return sum(account_balance(db, user_id, a.id, upto)
+               for a in db.query(Account).filter(Account.user_id == user_id).all())
 
 
 # ── transaction queries ───────────────────────────────────────────────────────
 
-def month_txns(db: Session, mk: str) -> List[Transaction]:
+def month_txns(db: Session, user_id: str, mk: str) -> List[Transaction]:
     return db.query(Transaction).filter(
-        Transaction.date.startswith(mk)
+        Transaction.user_id == user_id,
+        Transaction.date.startswith(mk),
     ).all()
 
+
+def hidden_item_ids(db: Session, user_id: str) -> set:
+    return {i for (i,) in db.query(PlanItem.id).filter(PlanItem.user_id == user_id,
+                                                        PlanItem.hidden == True).all()}  # noqa: E712
+
+
 def is_hidden(t: Transaction, db: Session) -> bool:
+    """HD-05: a transaction is hidden when flagged, or when linked to a hidden plan item."""
     if t.hidden:
         return True
-    if t.type == "expense" and t.item_id:
-        item = db.query(PlanItem).filter(PlanItem.id == t.item_id).first()
+    if t.item_id:
+        item = db.query(PlanItem).filter(PlanItem.id == t.item_id,
+                                         PlanItem.user_id == t.user_id).first()
         return bool(item and item.hidden)
     return False
 
-def spent_txns(db: Session, mk: str, item_id: str) -> List[Transaction]:
+
+def spent_txns(db: Session, user_id: str, mk: str, item_id: str) -> List[Transaction]:
     return db.query(Transaction).filter(
+        Transaction.user_id == user_id,
         Transaction.type == "expense",
         Transaction.item_id == item_id,
         Transaction.date.startswith(mk),
-        Transaction.pre_plan == False,  # noqa
+        Transaction.pre_plan == False,  # noqa: E712
     ).all()
 
-def spent(db: Session, mk: str, item_id: str) -> int:
-    return sum(t.amt for t in spent_txns(db, mk, item_id))
+
+def spent(db: Session, user_id: str, mk: str, item_id: str) -> int:
+    return sum(t.amt for t in spent_txns(db, user_id, mk, item_id))
 
 
 # ── committed / targets / ES formula ─────────────────────────────────────────
 
-def commit(db: Session, mk: str, item: PlanItem) -> int:
+def commit(db: Session, user_id: str, mk: str, item: PlanItem) -> int:
     if item.removed:
         return 0
-    x = spent(db, mk, item.id)
+    x = spent(db, user_id, mk, item.id)
     return x if item.done else max(item.E, x)
 
-def start_es(plan: MonthlyPlan, db: Session) -> int:
+
+def start_es(plan: MonthlyPlan, db: Session = None) -> int:
     return plan.M - sum(i.plan_e or 0 for i in plan.items if not i.removed)
 
-def approved_es(plan: MonthlyPlan, db: Session) -> int:
-    return start_es(plan, db) + sum(c.amt for c in plan.changes)
 
-def targets(db: Session, mk: str) -> Dict[str, int]:
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
+def approved_es(plan: MonthlyPlan, db: Session = None) -> int:
+    return start_es(plan) + sum(c.amt for c in plan.changes)
+
+
+def targets(db: Session, user_id: str, mk: str) -> Dict[str, int]:
+    plan = get_plan(db, user_id, mk)
     if not plan:
         return {}
+    items = {it.id: it for it in plan.items}
     out: Dict[str, int] = {}
     for it in plan.items:
-        out[f"i:{it.id}"] = (it.plan_e or 0) - commit(db, mk, it)
-    for t in month_txns(db, mk):
+        out[f"i:{it.id}"] = (it.plan_e or 0) - commit(db, user_id, mk, it)
+    for t in month_txns(db, user_id, mk):
         if t.pre_plan:
             continue
         if t.type == "income":
             out[f"t:{t.id}"] = t.amt
         elif t.type == "expense":
-            item = db.query(PlanItem).filter(PlanItem.id == t.item_id).first() if t.item_id else None
+            item = items.get(t.item_id) if t.item_id else None
             if not item or item.removed:
                 out[f"t:{t.id}"] = -t.amt
     return out
 
-def formula_es(db: Session, mk: str) -> int:
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
+
+def formula_es(db: Session, user_id: str, mk: str) -> int:
+    plan = get_plan(db, user_id, mk)
     if not plan:
         return 0
-    return start_es(plan, db) + sum(targets(db, mk).values())
+    return start_es(plan) + sum(targets(db, user_id, mk).values())
 
 
-# ── item statistics ───────────────────────────────────────────────────────────
+# ── item statistics (HIS-12: integer paise only) ─────────────────────────────
 
-def item_stats(db: Session, mk: str, item: PlanItem, today: Optional[str] = None) -> dict:
+def item_stats(db: Session, user_id: str, mk: str, item: PlanItem,
+               today: Optional[str] = None) -> dict:
     td = today or today_str()
     D = days_in(mk)
     if mk < mk_of(td):
@@ -151,44 +187,44 @@ def item_stats(db: Session, mk: str, item: PlanItem, today: Optional[str] = None
     else:
         n = int(td[8:10]) - 1
 
-    txns = spent_txns(db, mk, item.id)
+    E = item.E
+    txns = spent_txns(db, user_id, mk, item.id)
     X = sum(t.amt for t in txns)
     Xn = sum(t.amt for t in txns if mk < mk_of(td) or t.date < td)
     today_spent = sum(t.amt for t in txns if t.date == td)
-    remaining = item.E - X
+    remaining = E - X
 
     limit = can = 0
     F = X
 
     if not item.done:
         if item.type == "daily":
-            limit = max(0, (item.E - Xn) / (D - n)) if D - n > 0 else 0
+            # today's limit = max(0, (E - X_before_today) / (D - n)), floored (conservative)
+            limit = max(0, (E - Xn) // (D - n)) if D - n > 0 else 0
             can = max(0, limit - today_spent)
             O = sum(t.amt for t in txns if t.oneoff and t.date < td)
-            w = min(1.0, n / 14)
+            w = Fraction(min(n, 14), 14)
             if n == 0:
-                r = item.E / D
+                r = Fraction(E, D)
             else:
-                r = w * (Xn - O) / n + (1 - w) * item.E / D
-            F = max(X, Xn + r * (D - n))
-        elif item.type == "fixed":
-            F = max(item.E, X)
-            can = max(0, remaining)
-        else:
-            F = max(item.E, X)
+                r = w * Fraction(Xn - O, n) + (1 - w) * Fraction(E, D)
+            F = round_half_up(max(Fraction(X), Xn + r * (D - n)))
+        else:  # fixed | occasional
+            F = max(E, X)
             can = max(0, remaining)
 
-    pct = X / item.E if item.E else 0
-    if X > item.E:
+    # Status (BRD 4.6), integer cross-multiplication instead of float percentages.
+    forecast_over = F > E
+    if X > E:
         status = "Exceeded"
     elif item.done:
         status = "Completed"
-    elif pct >= 0.9:
+    elif E > 0 and X * 100 >= 90 * E:
         status = "Critical"
-    elif pct >= 0.75:
-        status = "Watch"
-    elif round(F) > item.E:
-        status = "Overspend Risk"
+    elif E > 0 and X * 100 >= 75 * E:
+        status = "Watch"      # 75% or more
+    elif forecast_over:
+        status = "Overspend Risk"   # below 75% but forecast F above estimate E (kept separate, client decision)
     else:
         status = "Safe"
 
@@ -198,35 +234,36 @@ def item_stats(db: Session, mk: str, item: PlanItem, today: Optional[str] = None
         "today_spent": today_spent,
         "limit": int(limit),
         "can": int(can),
-        "F": round(F),
-        "pct": pct,
+        "F": int(F),
+        "pct": (X / E) if E else 0.0,   # display ratio only, never used in money math
         "status": status,
+        "forecast_over": forecast_over,
     }
 
 
 # ── forecast ES ──────────────────────────────────────────────────────────────
 
-def forecast_es(db: Session, mk: str, today: Optional[str] = None) -> int:
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
+def forecast_es(db: Session, user_id: str, mk: str, today: Optional[str] = None) -> int:
+    plan = get_plan(db, user_id, mk)
     if not plan:
         return 0
-    v = formula_es(db, mk)
+    v = formula_es(db, user_id, mk)
     for it in plan.items:
         if it.removed or it.done:
             continue
-        s = item_stats(db, mk, it, today)
+        s = item_stats(db, user_id, mk, it, today)
         v -= max(0, s["F"] - max(it.E, s["X"]))
-    return round(v)
+    return int(v)
 
 
 # ── pending changes list ──────────────────────────────────────────────────────
 
-def pending_list(db: Session, mk: str, today: Optional[str] = None) -> List[dict]:
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
+def pending_list(db: Session, user_id: str, mk: str, today: Optional[str] = None) -> List[dict]:
+    plan = get_plan(db, user_id, mk)
     if not plan:
         return []
     td = today or today_str()
-    tg = targets(db, mk)
+    tg = targets(db, user_id, mk)
     ap: Dict[str, int] = {}
     for c in plan.changes:
         ap[c.key] = ap.get(c.key, 0) + c.amt
@@ -247,8 +284,8 @@ def pending_list(db: Session, mk: str, today: Optional[str] = None) -> List[dict
             label = it.name if it else "Item"
             if it:
                 hidden = it.hidden
-                x = spent(db, mk, item_id)
-                lx = spent_txns(db, mk, item_id)
+                x = spent(db, user_id, mk, item_id)
+                lx = spent_txns(db, user_id, mk, item_id)
                 if lx:
                     event_date = sorted(lx, key=lambda t: t.date)[-1].date
                 if it.removed:
@@ -270,7 +307,8 @@ def pending_list(db: Session, mk: str, today: Optional[str] = None) -> List[dict
             else:
                 cause = "Reversal: item deleted"
         else:
-            t = db.query(Transaction).filter(Transaction.id == item_id).first()
+            t = db.query(Transaction).filter(Transaction.id == item_id,
+                                             Transaction.user_id == user_id).first()
             if key not in tg:
                 old_change = next((c for c in plan.changes if c.key == key), None)
                 label = t.cat if t else (old_change.item_name if old_change else "Entry")
@@ -295,21 +333,22 @@ def pending_list(db: Session, mk: str, today: Optional[str] = None) -> List[dict
 
 # ── approve ───────────────────────────────────────────────────────────────────
 
-def approve(db: Session, keys: List[str], mk: str, today: Optional[str] = None) -> None:
-    import uuid
+def approve(db: Session, user_id: str, keys: List[str], mk: str,
+            today: Optional[str] = None) -> None:
     td = today or today_str()
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
+    plan = get_plan(db, user_id, mk)
     if not plan:
         return
-    after = approved_es(plan, db)
-    pending = {p["key"]: p for p in pending_list(db, mk, td)}
+    after = approved_es(plan)
+    pending = {p["key"]: p for p in pending_list(db, user_id, mk, td)}
     for key in keys:
         if key not in pending:
             continue
         c_data = pending[key]
         after += c_data["amt"]
         change = PlanChange(
-            id=str(uuid.uuid4())[:8],
+            id=new_id(),
+            user_id=user_id,
             plan_id=plan.id,
             key=key,
             amt=c_data["amt"],
@@ -326,11 +365,11 @@ def approve(db: Session, keys: List[str], mk: str, today: Optional[str] = None) 
 
 # ── alerts ────────────────────────────────────────────────────────────────────
 
-def run_checks(db: Session, mk: str, prev_es: Optional[int] = None,
+def run_checks(db: Session, user_id: str, mk: str, prev_es: Optional[int] = None,
                today: Optional[str] = None) -> List[dict]:
-    import uuid
+    from app.models.plan import Alert, ExceededRecord
     td = today or today_str()
-    plan = db.query(MonthlyPlan).filter(MonthlyPlan.month_key == mk).first()
+    plan = get_plan(db, user_id, mk)
     if not plan or plan.closed_date:
         return []
     fresh = []
@@ -343,16 +382,15 @@ def run_checks(db: Session, mk: str, prev_es: Optional[int] = None,
     for it in plan.items:
         if it.removed:
             continue
-        s = item_stats(db, mk, it, td)
+        s = item_stats(db, user_id, mk, it, td)
         for level in ("Overspend Risk", "Watch", "Critical", "Exceeded"):
             if s["status"] == level or (level == "Exceeded" and s["X"] > it.E):
                 k = f"{it.id}:{level}"
                 if k not in alerted:
-                    if it.alerted is None:
-                        it.alerted = {}
-                    it.alerted[k] = 1
-                    from app.models.plan import Alert
-                    a = Alert(id=str(uuid.uuid4())[:8], plan_id=plan.id,
+                    # reassign (not mutate) so SQLAlchemy persists the JSON change
+                    it.alerted = {**(it.alerted or {}), k: 1}
+                    alerted[k] = 1
+                    a = Alert(id=new_id(), user_id=user_id, plan_id=plan.id,
                               item_id=it.id, level=level, date=td, read=False)
                     db.add(a)
                     fresh.append({"item_id": it.id, "level": level, "date": td})
@@ -361,11 +399,10 @@ def run_checks(db: Session, mk: str, prev_es: Optional[int] = None,
         # Exceeded record
         if s["X"] > it.E:
             existing = next((r for r in plan.exceeded if r.item_id == it.id), None)
-            now_es = formula_es(db, mk)
+            now_es = formula_es(db, user_id, mk)
             if not existing:
-                from app.models.plan import ExceededRecord
                 er = ExceededRecord(
-                    id=str(uuid.uuid4())[:8], plan_id=plan.id,
+                    id=new_id(), user_id=user_id, plan_id=plan.id,
                     item_id=it.id, name=it.name, date=td,
                     over=s["X"] - it.E,
                     before=prev_es if prev_es is not None else now_es + (s["X"] - it.E),

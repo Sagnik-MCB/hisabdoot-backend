@@ -1,13 +1,15 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List
 
 
 class PlanItemCreate(BaseModel):
-    name: str
-    E: int
+    name: str = ""
+    E: int = Field(ge=0)
     type: str = "daily"
     due: Optional[int] = None
     hidden: bool = False
+    enc_name: Optional[str] = None   # HIS-18 ciphertext
+    enc_note: Optional[str] = None
 
 
 class PlanItemUpdate(BaseModel):
@@ -17,6 +19,8 @@ class PlanItemUpdate(BaseModel):
     due: Optional[int] = None
     hidden: Optional[bool] = None
     done: Optional[bool] = None
+    enc_name: Optional[str] = None
+    enc_note: Optional[str] = None
 
 
 class PlanItemOut(BaseModel):
@@ -30,15 +34,19 @@ class PlanItemOut(BaseModel):
     done_date: Optional[str] = None
     hidden: bool
     removed: bool
+    enc_name: Optional[str] = None
+    enc_note: Optional[str] = None
     # computed fields
     spent: int = 0
     remaining: int = 0
     today_spent: int = 0
     limit: int = 0
-    can: int = 0
+    can: int = 0                  # clamped >= 0
+    today_left: int = 0           # signed: limit - spent today (negative = over today's limit)
     forecast: int = 0
     pct: float = 0.0
-    status: str = "Safe"
+    status: str = "Safe"          # Safe | Overspend Risk | Watch | Critical | Exceeded | Completed
+    forecast_over: bool = False   # F above E (forecast above estimate)
 
     class Config:
         from_attributes = True
@@ -86,8 +94,8 @@ class AlertOut(BaseModel):
 
 
 class MonthlyPlanCreate(BaseModel):
-    month_key: str
-    M: int
+    month_key: str = Field(pattern=r"^\d{4}-\d{2}$")
+    M: int = Field(ge=0)
     items: List[PlanItemCreate]
 
 
@@ -106,10 +114,12 @@ class MonthlyPlanOut(BaseModel):
     alerts: List[AlertOut] = []
     exceeded: List[ExceededRecordOut] = []
     # computed
+    start_es: int = 0             # M - sum(plan_e)
     approved_es: int = 0
     formula_es: int = 0
     forecast_es: int = 0
     pending_count: int = 0
+    pending_delta: int = 0        # sum of all pending change amounts (incl. hidden, BR-06)
 
     class Config:
         from_attributes = True
@@ -121,4 +131,4 @@ class CloseMonthRequest(BaseModel):
 
 class ApproveRequest(BaseModel):
     keys: List[str]
-    month_key: str
+    month_key: Optional[str] = None

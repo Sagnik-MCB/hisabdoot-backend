@@ -1,3 +1,4 @@
+from .user import User, RefreshToken, LoginAttempt
 from .account import Account
 from .category import Category, Subcategory
 from .transaction import Transaction
@@ -6,8 +7,15 @@ from .recurring import RecurringEntry
 from .contact import Contact, ShareHistory
 from .settings import AppSettings
 
+# Every table that carries a user_id owner column (used by migrations, claim, backup).
+OWNED_MODELS = [
+    Account, Category, Subcategory, Transaction, MonthlyPlan, PlanItem, PlanChange,
+    ExceededRecord, Alert, RecurringEntry, Contact, ShareHistory,
+]
+
 __all__ = [
+    "User", "RefreshToken", "LoginAttempt",
     "Account", "Category", "Subcategory", "Transaction",
     "MonthlyPlan", "PlanItem", "PlanChange", "ExceededRecord", "Alert",
-    "RecurringEntry", "Contact", "ShareHistory", "AppSettings",
+    "RecurringEntry", "Contact", "ShareHistory", "AppSettings", "OWNED_MODELS",
 ]

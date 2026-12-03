@@ -1,104 +1,189 @@
-import json, base64, os
-from fastapi import APIRouter, Depends, HTTPException
+"""HIS-13 backup: user-scoped export, validated all-or-nothing import.
+
+Export/import both require unlock (HD-10). The client wraps the JSON in its own
+encrypted .hdbak container; the server only sees this JSON."""
+from typing import Any, Dict, List, Optional, Type
+
+from fastapi import APIRouter, Body, Depends
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, ValidationError, create_model
+from sqlalchemy import JSON, Boolean, Integer
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from typing import List
 
 from app.core.database import get_db
-from app.models.settings import AppSettings
+from app.core.deps import get_current_user, require_unlocked
+from app.core.errors import ApiError
+from app.models import (Account, Alert, AppSettings, Category, Contact, ExceededRecord,
+                        MonthlyPlan, PlanChange, PlanItem, RecurringEntry, ShareHistory,
+                        Subcategory, Transaction)
+from app.models.user import User
 from app.services.calc import today_str
+from app.services.seed import ensure_settings
 
-router = APIRouter(prefix="/backup", tags=["backup"])
+router = APIRouter(prefix="/backup", tags=["backup"], dependencies=[Depends(require_unlocked)])
+
+BACKUP_VERSION = 2
+
+# file key -> model, in insert (dependency) order
+TABLES: List[tuple] = [
+    ("accounts", Account), ("categories", Category), ("subcategories", Subcategory),
+    ("recurring", RecurringEntry), ("contacts", Contact), ("share_history", ShareHistory),
+    ("plans", MonthlyPlan), ("plan_items", PlanItem), ("transactions", Transaction),
+    ("plan_changes", PlanChange), ("exceeded", ExceededRecord), ("alerts", Alert),
+]
+
+# Settings fields that travel in a backup. Security material (hashes, keys, lockout) never does.
+SETTINGS_FIELDS = ["theme", "rem_count", "rem_start", "rem_gap", "rem_tone", "rem_tone_name",
+                   "rem_perms", "backup_auto", "backup_last_at", "backup_last_kind",
+                   "phone_face", "morning_pending", "days", "last_choice"]
+
+ACCOUNT_TYPE_MAP = {"cash": "cash", "upi": "upi", "card": "card", "credit": "card",
+                    "credit card": "card", "wallet": "wallet"}
 
 
-def _settings(db: Session) -> AppSettings:
-    s = db.query(AppSettings).filter(AppSettings.id == "main").first()
-    if not s:
-        s = AppSettings(id="main"); db.add(s); db.commit(); db.refresh(s)
-    return s
+def _row_schema(model) -> Type[BaseModel]:
+    fields: Dict[str, Any] = {}
+    for c in model.__table__.columns:
+        if c.name == "user_id":
+            continue
+        if isinstance(c.type, Integer):
+            t: Any = StrictInt
+        elif isinstance(c.type, Boolean):
+            t = StrictBool
+        elif isinstance(c.type, JSON):
+            t = Any
+        else:
+            t = str
+        required = c.primary_key or (not c.nullable and c.default is None)
+        fields[c.name] = (t, ...) if required else (Optional[t], None)
+    return create_model(f"{model.__name__}Row", __config__=ConfigDict(extra="ignore"), **fields)
+
+
+ROW_SCHEMAS = {key: _row_schema(model) for key, model in TABLES}
+
+
+def _to_dict(row) -> dict:
+    return {c.name: getattr(row, c.name) for c in row.__table__.columns if c.name != "user_id"}
 
 
 @router.post("/export")
-def export_backup(db: Session = Depends(get_db)):
-    """
-    Export all data as a JSON blob (encrypted in production via AES-GCM on client).
-    For the API version we return plain JSON the client should encrypt before storing.
-    """
-    from app.models.account import Account
-    from app.models.category import Category, Subcategory
-    from app.models.transaction import Transaction
-    from app.models.plan import MonthlyPlan, PlanItem, PlanChange, ExceededRecord, Alert
-    from app.models.recurring import RecurringEntry
-    from app.models.contact import Contact, ShareHistory
-
-    def to_dict(row):
-        return {c.name: getattr(row, c.name)
-                for c in row.__table__.columns}
-
-    data = {
-        "accounts": [to_dict(r) for r in db.query(Account).all()],
-        "categories": [to_dict(r) for r in db.query(Category).all()],
-        "subcategories": [to_dict(r) for r in db.query(Subcategory).all()],
-        "transactions": [to_dict(r) for r in db.query(Transaction).all()],
-        "plans": [to_dict(r) for r in db.query(MonthlyPlan).all()],
-        "plan_items": [to_dict(r) for r in db.query(PlanItem).all()],
-        "plan_changes": [to_dict(r) for r in db.query(PlanChange).all()],
-        "exceeded": [to_dict(r) for r in db.query(ExceededRecord).all()],
-        "alerts": [to_dict(r) for r in db.query(Alert).all()],
-        "recurring": [to_dict(r) for r in db.query(RecurringEntry).all()],
-        "contacts": [to_dict(r) for r in db.query(Contact).all()],
-        "share_history": [to_dict(r) for r in db.query(ShareHistory).all()],
-        "settings": to_dict(_settings(db)),
-        "exported_at": today_str(),
-    }
-    s = _settings(db)
+def export_backup(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    data = {key: [_to_dict(r) for r in db.query(model).filter(model.user_id == user.id).all()]
+            for key, model in TABLES}
+    s = ensure_settings(db, user.id)
+    data["settings"] = {k: getattr(s, k) for k in SETTINGS_FIELDS}
     s.backup_last_at = today_str()
     s.backup_last_kind = "Manual"
     db.commit()
-    return data
+    return {"version": BACKUP_VERSION, "exported_at": today_str(), "data": data}
+
+
+def _invalid(msg: str, **extra) -> ApiError:
+    return ApiError(422, "invalid_backup", reason=msg, **extra)
+
+
+def _validate(raw: dict) -> Dict[str, List[dict]]:
+    if not isinstance(raw, dict):
+        raise _invalid("not an object")
+    data = raw.get("data") if isinstance(raw.get("data"), dict) else raw  # v2 or legacy flat v1
+    out: Dict[str, List[dict]] = {}
+    for key, _model in TABLES:
+        rows = data.get(key) or []
+        if not isinstance(rows, list):
+            raise _invalid(f"{key} must be a list")
+        parsed = []
+        for i, r in enumerate(rows):
+            if not isinstance(r, dict):
+                raise _invalid(f"{key}[{i}] must be an object")
+            try:
+                parsed.append(ROW_SCHEMAS[key](**r).model_dump())
+            except ValidationError as e:
+                raise _invalid(f"{key}[{i}]", errors=e.errors(include_url=False, include_context=False))
+        ids = [p["id"] for p in parsed]
+        if len(ids) != len(set(ids)):
+            raise _invalid(f"duplicate ids in {key}")
+        out[key] = parsed
+    if not any(out.values()):
+        raise _invalid("backup is empty")
+
+    for t in out["transactions"]:
+        for col in ("cat", "sub", "to_acc", "item_id", "rec_id"):
+            if t.get(col) == "":
+                t[col] = None
+    for a in out["accounts"]:
+        a["type"] = ACCOUNT_TYPE_MAP.get((a.get("type") or "").strip().lower(), "bank")
+        if a.get("opening") is not None and a["opening"] < 0:
+            raise _invalid("negative opening balance")
+
+    ids = {key: {r["id"] for r in rows} for key, rows in out.items()}
+
+    def ref(key: str, col: str, target: str, nullable: bool = True):
+        for r in out[key]:
+            v = r.get(col)
+            if v is None and nullable:
+                continue
+            if v not in ids[target]:
+                raise _invalid(f"{key}.{col} references unknown id {v!r}")
+
+    ref("subcategories", "category_id", "categories", nullable=False)
+    ref("recurring", "cat", "categories", nullable=False)
+    ref("recurring", "acc", "accounts", nullable=False)
+    ref("share_history", "contact_id", "contacts", nullable=False)
+    for key in ("plan_items", "plan_changes", "exceeded", "alerts"):
+        ref(key, "plan_id", "plans", nullable=False)
+    ref("transactions", "acc", "accounts", nullable=False)
+    ref("transactions", "to_acc", "accounts")
+    ref("transactions", "cat", "categories")
+    ref("transactions", "sub", "subcategories")
+    ref("transactions", "item_id", "plan_items")
+    ref("transactions", "rec_id", "recurring")
+    months = [p["month_key"] for p in out["plans"]]
+    if len(months) != len(set(months)):
+        raise _invalid("duplicate month_key in plans")
+    out["_settings"] = data.get("settings") if isinstance(data.get("settings"), dict) else {}
+    return out
 
 
 @router.post("/import")
-def import_backup(data: dict, db: Session = Depends(get_db)):
-    """
-    Restore from exported backup JSON. Wipes all existing data.
-    """
-    from app.models.account import Account
-    from app.models.category import Category, Subcategory
-    from app.models.transaction import Transaction
-    from app.models.plan import MonthlyPlan, PlanItem, PlanChange, ExceededRecord, Alert
-    from app.models.recurring import RecurringEntry
-    from app.models.contact import Contact, ShareHistory
-
-    # Clear tables in dependency order
-    for model in [Alert, ExceededRecord, PlanChange, PlanItem, MonthlyPlan,
-                  Transaction, ShareHistory, Contact, RecurringEntry,
-                  Subcategory, Category, Account]:
-        db.query(model).delete()
-    db.commit()
-
-    def insert_rows(model, rows):
-        for row in (rows or []):
-            db.add(model(**row))
-        db.commit()
-
-    insert_rows(Account, data.get("accounts"))
-    insert_rows(Category, data.get("categories"))
-    insert_rows(Subcategory, data.get("subcategories"))
-    insert_rows(RecurringEntry, data.get("recurring"))
-    insert_rows(Contact, data.get("contacts"))
-    insert_rows(ShareHistory, data.get("share_history"))
-    insert_rows(MonthlyPlan, data.get("plans"))
-    insert_rows(PlanItem, data.get("plan_items"))
-    insert_rows(PlanChange, data.get("plan_changes"))
-    insert_rows(ExceededRecord, data.get("exceeded"))
-    insert_rows(Alert, data.get("alerts"))
-
-    if "settings" in data:
-        s_data = data["settings"]
-        s = _settings(db)
-        for k, v in s_data.items():
-            if hasattr(s, k) and k != "id":
+def import_backup(raw: dict = Body(...), db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    data = _validate(raw)  # nothing touched until the whole file validated
+    try:
+        # delete only this user's rows, children first
+        for _key, model in reversed(TABLES):
+            db.query(model).filter(model.user_id == user.id).delete(synchronize_session=False)
+        db.flush()
+        # ids are global primary keys: refuse rows whose id belongs to another user
+        for key, model in TABLES:
+            row_ids = [r["id"] for r in data[key]]
+            if row_ids and db.query(model.id).filter(model.id.in_(row_ids)).first():
+                raise ApiError(409, "backup_id_conflict", table=key)
+        for key, model in TABLES:
+            for r in data[key]:
+                # drop None so column defaults apply (e.g. time, tags)
+                db.add(model(**{k: v for k, v in r.items() if v is not None}, user_id=user.id))
+            db.flush()
+        s = ensure_settings(db, user.id)
+        for k in SETTINGS_FIELDS:
+            v = data["_settings"].get(k)
+            if v is None:
+                continue
+            col_t = AppSettings.__table__.columns[k].type
+            ok = (isinstance(v, dict) if isinstance(col_t, JSON)
+                  else isinstance(v, bool) if isinstance(col_t, Boolean)
+                  else (isinstance(v, int) and not isinstance(v, bool)) if isinstance(col_t, Integer)
+                  else isinstance(v, str))
+            if ok:
                 setattr(s, k, v)
         db.commit()
-
-    return {"imported": True, "exported_at": data.get("exported_at")}
+    except ApiError:
+        db.rollback()
+        raise
+    except IntegrityError:
+        db.rollback()
+        raise _invalid("integrity error")
+    except Exception:
+        db.rollback()
+        raise
+    return {"imported": True, "exported_at": raw.get("exported_at"),
+            "counts": {key: len(data[key]) for key, _ in TABLES}}
