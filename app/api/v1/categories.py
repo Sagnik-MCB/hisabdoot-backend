@@ -1,6 +1,6 @@
 import uuid
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from typing import List
 
 from app.core.database import get_db
@@ -13,7 +13,7 @@ router = APIRouter(prefix="/categories", tags=["categories"])
 
 @router.get("", response_model=List[CategoryOut])
 def list_categories(db: Session = Depends(get_db)):
-    return db.query(Category).order_by(Category.sort_order).all()
+    return db.query(Category).options(selectinload(Category.subs)).order_by(Category.sort_order).all()
 
 
 @router.post("", response_model=CategoryOut, status_code=201)
