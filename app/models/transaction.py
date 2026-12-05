@@ -26,3 +26,15 @@ class Transaction(Base):
     # HIS-18: client-side encrypted fields (base64, server never decrypts)
     enc_note = Column(Text, nullable=True)
     enc_photo = Column(Text, nullable=True)
+
+
+class TransactionTrash(Base):
+    """HIS-26: a deleted transaction kept for Undo; restored with the same id.
+
+    `data` holds every column of the deleted row. Rows older than a day are purged."""
+    __tablename__ = "transaction_trash"
+
+    id = Column(String, primary_key=True)          # the deleted transaction's id
+    user_id = Column(String, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    data = Column(JSON, nullable=False)
+    deleted_at = Column(String, nullable=False)     # ISO datetime (UTC)

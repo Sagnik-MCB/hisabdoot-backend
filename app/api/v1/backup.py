@@ -15,7 +15,7 @@ from app.core.deps import get_current_user, require_unlocked
 from app.core.errors import ApiError
 from app.models import (Account, Alert, AppSettings, Category, Contact, ExceededRecord,
                         MonthlyPlan, PlanChange, PlanItem, RecurringEntry, ShareHistory,
-                        Subcategory, Transaction)
+                        Subcategory, Transaction, TransactionTrash)
 from app.models.user import User
 from app.services.calc import today_str
 from app.services.seed import ensure_settings
@@ -152,6 +152,9 @@ def import_backup(raw: dict = Body(...), db: Session = Depends(get_db),
         # delete only this user's rows, children first
         for _key, model in reversed(TABLES):
             db.query(model).filter(model.user_id == user.id).delete(synchronize_session=False)
+        # undo trash refers to the replaced data; restoring it later would mix two datasets
+        db.query(TransactionTrash).filter(TransactionTrash.user_id == user.id).delete(
+            synchronize_session=False)
         db.flush()
         # ids are global primary keys: refuse rows whose id belongs to another user
         for key, model in TABLES:

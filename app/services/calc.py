@@ -3,7 +3,7 @@ Calculation engine — mirrors the prototype's JavaScript engine exactly.
 All amounts are in paise (integer). Dates are ISO strings "YYYY-MM-DD".
 """
 from typing import List, Dict, Optional, Tuple
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import calendar
 from fractions import Fraction
 
@@ -16,8 +16,12 @@ from app.core.security import new_id
 
 # ── date helpers ──────────────────────────────────────────────────────────────
 
+IST = timezone(timedelta(hours=5, minutes=30))  # India has no DST; no tzdata needed
+
+
 def today_str() -> str:
-    return date.today().isoformat()
+    """Today in India. The server runs in UTC, so date.today() is wrong until 05:30 IST."""
+    return datetime.now(IST).date().isoformat()
 
 def mk_of(d: str) -> str:
     return d[:7]
