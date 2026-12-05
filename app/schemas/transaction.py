@@ -1,10 +1,51 @@
-from pydantic import BaseModel
-from typing import Optional, List
+from datetime import date as _date
+from typing import List, Literal, Optional
+
+from pydantic import BaseModel, Field, field_validator
+
+TxType = Literal["income", "expense", "transfer"]
+
+# HIS-22: amounts are whole paise above zero; ₹10 crore cap guards against typos and overflow.
+MAX_AMT = 10_000_000_000
 
 
-class TransactionBase(BaseModel):
-    type: str
-    amt: int
+def _check_date(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return v
+    try:
+        if len(v) != 10:
+            raise ValueError
+        _date.fromisoformat(v)
+    except ValueError:
+        raise ValueError("date must be YYYY-MM-DD")
+    return v
+
+
+def _check_time(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return v
+    parts = v.split(":")
+    if (len(parts) != 2 or not all(p.isdigit() and len(p) == 2 for p in parts)
+            or int(parts[0]) > 23 or int(parts[1]) > 59):
+        raise ValueError("time must be HH:MM")
+    return v
+
+
+def _clean_tags(v: Optional[List[str]]) -> Optional[List[str]]:
+    if v is None:
+        return v
+    out: List[str] = []
+    for t in v:
+        t = (t or "").strip()[:30]
+        if t and t.lower() not in (x.lower() for x in out):
+            out.append(t)
+    return out[:20]
+
+
+class TransactionCreate(BaseModel):
+    id: Optional[str] = None   # ignored: the server always generates uuid4().hex
+    type: TxType
+    amt: int = Field(gt=0, le=MAX_AMT)
     date: str
     time: str = "13:00"
     cat: Optional[str] = None
@@ -12,7 +53,8 @@ class TransactionBase(BaseModel):
     acc: str
     to_acc: Optional[str] = None
     item_id: Optional[str] = None
-    note: Optional[str] = ""          # null allowed: hidden+encrypted rows send no plaintext
+    rec_id: Optional[str] = None
+    note: Optional[str] = Field("", max_length=500)  # null allowed: hidden+encrypted rows send no plaintext
     tags: List[str] = []
     hidden: bool = False
     oneoff: bool = False
@@ -20,15 +62,14 @@ class TransactionBase(BaseModel):
     enc_note: Optional[str] = None    # HIS-18: base64 ciphertext, server never decrypts
     enc_photo: Optional[str] = None
 
-
-class TransactionCreate(TransactionBase):
-    id: Optional[str] = None   # ignored: the server always generates uuid4().hex
-    rec_id: Optional[str] = None
+    _d = field_validator("date")(_check_date)
+    _t = field_validator("time")(_check_time)
+    _g = field_validator("tags")(_clean_tags)
 
 
 class TransactionUpdate(BaseModel):
-    type: Optional[str] = None
-    amt: Optional[int] = None
+    type: Optional[TxType] = None
+    amt: Optional[int] = Field(None, gt=0, le=MAX_AMT)
     date: Optional[str] = None
     time: Optional[str] = None
     cat: Optional[str] = None
@@ -36,7 +77,7 @@ class TransactionUpdate(BaseModel):
     acc: Optional[str] = None
     to_acc: Optional[str] = None
     item_id: Optional[str] = None
-    note: Optional[str] = None
+    note: Optional[str] = Field(None, max_length=500)
     tags: Optional[List[str]] = None
     hidden: Optional[bool] = None
     oneoff: Optional[bool] = None
@@ -44,12 +85,31 @@ class TransactionUpdate(BaseModel):
     enc_note: Optional[str] = None
     enc_photo: Optional[str] = None
 
+    _d = field_validator("date")(_check_date)
+    _t = field_validator("time")(_check_time)
+    _g = field_validator("tags")(_clean_tags)
 
-class TransactionOut(TransactionBase):
+
+class TransactionOut(BaseModel):
+    """Output is not validated against the input rules, so legacy rows still load."""
     id: str
+    type: str
+    amt: int
+    date: str
+    time: Optional[str] = "13:00"
+    cat: Optional[str] = None
+    sub: Optional[str] = None
+    acc: str
+    to_acc: Optional[str] = None
+    item_id: Optional[str] = None
+    rec_id: Optional[str] = None
     note: Optional[str] = ""
     tags: Optional[List[str]] = []
-    rec_id: Optional[str] = None
+    hidden: bool = False
+    oneoff: Optional[bool] = False
+    pre_plan: Optional[bool] = False
+    enc_note: Optional[str] = None
+    enc_photo: Optional[str] = None
 
     class Config:
         from_attributes = True
