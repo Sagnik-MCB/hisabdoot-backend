@@ -110,3 +110,21 @@ def onboard(client, tok, password="app-pass-1", pattern=None) -> str:
     r = client.post("/api/v1/settings/onboard", json=body, headers=auth(tok))
     assert r.status_code == 200, r.text
     return r.json()["unlock_token"]
+
+
+def make_plan(client, h, mk: str = None, items=(), M: int = None) -> dict:
+    """Save a plan for `mk` (default: this month). Decisions 05 Dec 2026: entries need a plan,
+    and M must equal the accounts' total at the month start, so when M is given the Cash
+    opening balance is moved to make the total match."""
+    from app.services.calc import today_str
+    mk = mk or today_str()[:7]
+    bal = client.get(f"/api/v1/plans/{mk}/money-in-hand", headers=h).json()["balance"]
+    if M is not None and M != bal:
+        cash = next(a for a in client.get("/api/v1/accounts", headers=h).json() if a["name"] == "Cash")
+        r = client.patch(f"/api/v1/accounts/{cash['id']}", headers=h,
+                         json={"opening": cash["opening"] + M - bal})
+        assert r.status_code == 200, r.text
+        bal = M
+    r = client.post("/api/v1/plans", headers=h, json={"month_key": mk, "M": bal, "items": list(items)})
+    assert r.status_code == 201, r.text
+    return r.json()

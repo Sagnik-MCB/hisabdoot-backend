@@ -1,4 +1,4 @@
-from tests.conftest import auth, onboard, register
+from tests.conftest import make_plan, auth, onboard, register
 
 API = "/api/v1"
 
@@ -138,8 +138,9 @@ def test_hidden_needs_unlock(client):
     unlock = onboard(client, t)
     h, hu = auth(t), auth(t, unlock)
     acc = client.get(f"{API}/accounts", headers=h).json()[0]["id"]
-    plan = client.post(f"{API}/plans", headers=h, json={"month_key": "2026-12", "M": 1000000, "items": [
-        {"name": "Visible", "E": 100000}, {"name": "", "E": 200000, "hidden": True, "enc_name": "Y2lwaGVy"}]}).json()
+    plan = make_plan(client, h, "2026-12", [
+        {"name": "Visible", "E": 100000}, {"name": "", "E": 200000, "hidden": True, "enc_name": "Y2lwaGVy"}],
+        M=1000000)
     assert len(plan["items"]) == 1  # hidden item omitted without unlock
     full = client.get(f"{API}/plans/2026-12?inc_hidden=true", headers=hu).json()
     hidden_item = next(i for i in full["items"] if i["hidden"])

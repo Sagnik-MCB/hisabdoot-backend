@@ -54,10 +54,10 @@ def test_stamp_upgrade_claim_then_not_null(old_db, client):
     with engine.begin() as conn:
         conn.execute(text("DELETE FROM alembic_version"))
     command.stamp(alembic_cfg(False), "0001")
-    command.upgrade(alembic_cfg(False), "head")   # deployable head == 0004
+    command.upgrade(alembic_cfg(False), "head")   # deployable head == 0005
     engine.dispose()
     with engine.connect() as conn:
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0004"
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0005"
         types = dict(conn.execute(text("SELECT id, type FROM accounts")).all())
     assert types == {"cash": "cash", "bank": "bank", "cc": "card", "upi": "upi"}
 

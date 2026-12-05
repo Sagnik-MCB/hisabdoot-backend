@@ -117,9 +117,11 @@ def post_due_entries(db: Session = Depends(get_db), user: User = Depends(get_cur
             if d <= (r.last or ""):
                 k += 1
                 continue
+            plan = get_plan(db, user.id, mk_of(d))
+            if not plan:
+                break   # no entry without a plan: posted once that month's plan is saved
             item_id = None
             if r.type == "expense" and r.item_name:
-                plan = get_plan(db, user.id, mk_of(d))
                 if plan:
                     it = next((i for i in plan.items
                                if not i.removed and i.name == r.item_name), None)

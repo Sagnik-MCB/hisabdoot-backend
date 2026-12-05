@@ -16,8 +16,8 @@ from app.models.plan import MonthlyPlan, PlanItem
 from app.models.transaction import Transaction, TransactionTrash
 from app.models.user import User
 from app.schemas.transaction import TransactionCreate, TransactionOut, TransactionUpdate
-from app.services.calc import (formula_es, hidden_item_ids, is_hidden, mk_of, run_checks,
-                               today_str)
+from app.services.calc import (formula_es, hidden_item_ids, is_hidden, mk_of, require_plan,
+                               run_checks, today_str)
 
 router = APIRouter(prefix="/transactions", tags=["transactions"])
 
@@ -156,6 +156,7 @@ def create_transaction(body: TransactionCreate, db: Session = Depends(get_db),
     if data.get("note") is None or data.get("enc_note"):
         data["note"] = ""   # HIS-18: an encrypted note never keeps a plaintext copy
     data.update(_normalise(db, user, data))
+    require_plan(db, user.id, data["date"])
     mk = mk_of(data["date"])
     prev = formula_es(db, user.id, mk)
     t = Transaction(id=new_id(), user_id=user.id, **data)
@@ -196,6 +197,8 @@ def update_transaction(txn_id: str, body: TransactionUpdate, db: Session = Depen
         data["sub"] = None  # a new category drops the old subcategory
     merged = {**_row_of(t), **data}
     data.update(_normalise(db, user, merged))
+    if mk_of(merged["date"]) != mk_of(t.date):
+        require_plan(db, user.id, merged["date"])   # moving into a month needs its plan
     old_mk = mk_of(t.date)
     prev = formula_es(db, user.id, old_mk)
     for k, v in data.items():

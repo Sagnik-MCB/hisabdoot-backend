@@ -1,14 +1,16 @@
 """Sprint 2 (HIS-21..HIS-27): entry rules, transfers, categories, undo and search."""
 from app.services.calc import add_days, add_month, today_str
 from app.services.seed import DEFAULT_CATEGORIES
-from tests.conftest import auth, onboard, register
+from tests.conftest import auth, make_plan, onboard, register
 
 API = "/api/v1"
 
 
-def _setup(client):
+def _setup(client, plan=True):
     t = register(client)
     h = auth(t)
+    if plan:
+        make_plan(client, h)   # entries need this month's plan (decision 05 Dec 2026)
     accs = {a["name"]: a["id"] for a in client.get(f"{API}/accounts", headers=h).json()}
     cats = client.get(f"{API}/categories", headers=h).json()
     exp = next(c for c in cats if c["kind"] == "expense")
@@ -34,6 +36,9 @@ def test_amount_date_time_type_rules(client):
     assert _tx(client, h, acc=cash, date="2026-13-01").status_code == 422
     assert _tx(client, h, acc=cash, date="5/12/2026").status_code == 422
     assert _tx(client, h, acc=cash, time="25:00").status_code == 422
+    r = _tx(client, h, acc=cash, date="2025-01-15")                          # no plan that month
+    assert r.status_code == 422 and r.json() == {"detail": "no_plan_for_month", "month": "2025-01"}
+    make_plan(client, h, "2025-01")
     future = _tx(client, h, acc=cash, date=add_days(today_str(), 1))
     assert future.status_code == 422 and future.json()["detail"] == "future_date"
     old = _tx(client, h, acc=cash, date="2025-01-15", time="08:30", cat=exp["id"])  # backdating
@@ -51,11 +56,10 @@ def test_sub_must_belong_to_cat(client):
 
 
 def test_item_must_be_in_the_entry_month(client):
-    _, h, accs, _, _ = _setup(client)
+    _, h, accs, _, _ = _setup(client, plan=False)
     mk = today_str()[:7]
     prev = add_month(mk, -1)
-    plan = client.post(f"{API}/plans", headers=h, json={"month_key": mk, "M": 100000,
-                                                        "items": [{"name": "Food", "E": 3000}]}).json()
+    plan = make_plan(client, h, mk, [{"name": "Food", "E": 3000}], M=100000)
     item = plan["items"][0]["id"]
     r = _tx(client, h, acc=accs["Cash"], item_id=item, date=f"{prev}-10")
     assert r.status_code == 422 and r.json()["detail"] == "item_not_in_month"
@@ -65,10 +69,11 @@ def test_item_must_be_in_the_entry_month(client):
 
 
 def test_backdate_into_closed_month(client):
-    _, h, accs, _, _ = _setup(client)
+    _, h, accs, _, _ = _setup(client, plan=False)
     prev = add_month(today_str()[:7], -1)
-    client.post(f"{API}/plans", headers=h, json={"month_key": prev, "M": 100000,
-                                                 "items": [{"name": "Food", "E": 3000}]})
+    food = make_plan(client, h, prev, [{"name": "Food", "E": 3000}], M=100000)["items"][0]
+    client.post(f"{API}/plans/{prev}/items/{food['id']}/toggle-done", headers=h)
+    client.post(f"{API}/plans/{prev}/approve", headers=h, json={"keys": [f"i:{food['id']}"]})
     assert client.post(f"{API}/plans/{prev}/close", headers=h).status_code == 200
     r = _tx(client, h, acc=accs["Cash"], date=f"{prev}-05", amt=500)        # decision 30 Nov
     assert r.status_code == 201
@@ -77,10 +82,9 @@ def test_backdate_into_closed_month(client):
 
 
 def test_edit_moves_month_and_clears_refs(client):
-    _, h, accs, exp, _ = _setup(client)
+    _, h, accs, exp, _ = _setup(client, plan=False)
     mk = today_str()[:7]
-    plan = client.post(f"{API}/plans", headers=h, json={"month_key": mk, "M": 100000,
-                                                        "items": [{"name": "Food", "E": 3000}]}).json()
+    plan = make_plan(client, h, mk, [{"name": "Food", "E": 3000}], M=100000)
     item = plan["items"][0]["id"]
     sub = client.post(f"{API}/categories/{exp['id']}/subs", headers=h, json={"name": "Tea"}).json()
     t = _tx(client, h, acc=accs["Cash"], cat=exp["id"], sub=sub["id"], item_id=item, amt=4000).json()
@@ -106,12 +110,11 @@ def test_edit_moves_month_and_clears_refs(client):
 # ── HIS-25: transfers (AT-01) ────────────────────────────────────────────────
 
 def test_at01_transfer(client):
-    _, h, accs, exp, _ = _setup(client)
+    _, h, accs, exp, _ = _setup(client, plan=False)
     bank, cash = accs["Bank"], accs["Cash"]
     mk = today_str()[:7]
-    client.post(f"{API}/plans", headers=h, json={"month_key": mk, "M": 500000,
-                                                 "items": [{"name": "Food", "E": 3000}]})
     client.put(f"{API}/accounts/{bank}", headers=h, json={"opening": 500000})
+    make_plan(client, h, mk, [{"name": "Food", "E": 3000}])
     es0 = client.get(f"{API}/plans/{mk}", headers=h).json()["formula_es"]
     rep0 = client.post(f"{API}/reports/data", headers=h, json={"kind": "month", "date": today_str()}).json()
 
@@ -192,10 +195,9 @@ def test_category_crud_and_delete_rules(client):
 # ── HIS-26: delete + undo (AT-05) ────────────────────────────────────────────
 
 def test_delete_undo_restores_same_id_and_pending(client):
-    _, h, accs, _, _ = _setup(client)
+    _, h, accs, _, _ = _setup(client, plan=False)
     mk = today_str()[:7]
-    plan = client.post(f"{API}/plans", headers=h, json={"month_key": mk, "M": 100000,
-                                                        "items": [{"name": "Food", "E": 3000}]}).json()
+    plan = make_plan(client, h, mk, [{"name": "Food", "E": 3000}], M=100000)
     item = plan["items"][0]["id"]
     t = _tx(client, h, acc=accs["Cash"], item_id=item, amt=4000).json()   # 1000 over
     pend = client.get(f"{API}/plans/{mk}/pending", headers=h).json()
@@ -249,6 +251,7 @@ def test_search_and_filters(client):
     sub = client.post(f"{API}/categories/{exp['id']}/subs", headers=h, json={"name": "Masala Dosa"}).json()
     a = _tx(client, h, acc=accs["Cash"], cat=exp["id"], sub=sub["id"], amt=12000, note="lunch").json()
     b = _tx(client, h, acc=accs["UPI"], cat=exp["id"], amt=50000, tags=["Office", "office", " trip "]).json()
+    make_plan(client, h, "2025-04")
     c = _tx(client, h, acc=accs["Bank"], type="income", cat=inc["id"], amt=900000,
             date="2025-04-01").json()
     d = _tx(client, h, type="transfer", acc=accs["Bank"], to_acc=accs["Wallet"], amt=2000).json()
