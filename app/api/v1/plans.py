@@ -15,7 +15,8 @@ from app.schemas.plan import (AlertOut, ApproveRequest, ExceededRecordOut, Month
                               MonthlyPlanOut, PlanChangeOut, PlanItemCreate, PlanItemOut,
                               PlanItemUpdate)
 from app.services.calc import (approve, approved_es, forecast_es, formula_es, get_plan,
-                               item_stats, pending_list, run_checks, spent, start_es, today_str)
+                               item_stats, mk_of, pending_list, plan_month_balance, run_checks,
+                               spent, start_es, today_str)
 
 router = APIRouter(prefix="/plans", tags=["plans"])
 
@@ -52,7 +53,7 @@ def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -
     hidden_ids = {it.id for it in plan.items if it.hidden}
     pending = pending_list(db, user_id, mk)
     return MonthlyPlanOut(
-        id=plan.id, month_key=mk, M=plan.M, saved_at=plan.saved_at,
+        id=plan.id, month_key=mk, M=plan.M, M0=plan.M0, saved_at=plan.saved_at,
         closed_date=plan.closed_date,
         closed_start_es=plan.closed_start_es, closed_end_es=plan.closed_end_es,
         closed_estimates=plan.closed_estimates, closed_actual=plan.closed_actual,
@@ -119,12 +120,28 @@ def _item_name(body) -> str:
     return name
 
 
+def _check_money(db: Session, user: User, mk: str, M: int) -> None:
+    """Decision 05 Dec 2026: money in hand must equal the accounts' total when the month starts."""
+    balance = plan_month_balance(db, user.id, mk)
+    if M != balance:
+        raise ApiError(422, "money_mismatch", balance=balance)
+
+
+@router.get("/{mk}/money-in-hand")
+def money_in_hand(mk: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Total of all accounts up to the day before the month starts: the M a new plan must use."""
+    return {"month_key": mk, "balance": plan_month_balance(db, user.id, mk)}
+
+
 @router.post("", response_model=MonthlyPlanOut, status_code=201)
 def create_plan(body: MonthlyPlanCreate, db: Session = Depends(get_db),
                 user: User = Depends(get_current_user)):
+    if body.month_key > mk_of(today_str()):
+        raise ApiError(422, "future_month")
     if get_plan(db, user.id, body.month_key):
-        raise ApiError(400, "Plan for this month already exists")
-    plan = MonthlyPlan(id=new_id(), user_id=user.id, month_key=body.month_key, M=body.M,
+        raise ApiError(409, "plan_exists")
+    _check_money(db, user, body.month_key, body.M)
+    plan = MonthlyPlan(id=new_id(), user_id=user.id, month_key=body.month_key, M=body.M, M0=body.M,
                        saved_at=today_str())
     db.add(plan); db.flush()
     for i, it in enumerate(body.items):
@@ -163,8 +180,14 @@ def update_item(mk: str, item_id: str, body: PlanItemUpdate, db: Session = Depen
     item = _owned_item(db, user, plan, item_id, unlocked)
     data = body.model_dump(exclude_unset=True)
     data = {k: v for k, v in data.items() if v is not None or k.startswith("enc_")}
-    if "E" in data and data["E"] < 0:
+    if "E" in data and data["E"] <= 0:
         raise ApiError(422, "invalid_estimate")
+    new_type = data.get("type", item.type)
+    if new_type == "fixed":
+        if data.get("due", item.due) is None:
+            raise ApiError(422, "due_required")
+    else:
+        data["due"] = None
     if "name" in data and not (data["name"] or "").strip():
         if item.hidden or data.get("hidden"):
             data["name"] = HIDDEN_PLACEHOLDER
@@ -220,12 +243,18 @@ def get_pending(mk: str, inc_hidden: bool = False, db: Session = Depends(get_db)
 def approve_changes(mk: str, body: ApproveRequest, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
     plan = _owned_plan(db, user, mk)
-    hidden_keys = {p["key"] for p in pending_list(db, user.id, mk) if p["hidden"]}
-    if hidden_keys & set(body.keys):
+    pending = {p["key"]: p for p in pending_list(db, user.id, mk)}
+    if {k for k, p in pending.items() if p["hidden"]} & set(body.keys):
         ensure_unlocked(unlocked)
-    approve(db, user.id, body.keys, mk)
+    keys, skipped = list(body.keys), []
+    if body.expected is not None:   # HIS-35: never approve an amount the user did not see
+        skipped = [k for k in keys if k in pending and body.expected.get(k) != pending[k]["amt"]]
+        keys = [k for k in keys if k not in skipped]
+    if body.keys and skipped and not keys:
+        raise ApiError(409, "pending_changed", skipped=skipped)
+    approve(db, user.id, keys, mk)
     db.refresh(plan)
-    return {"approved_es": approved_es(plan)}
+    return {"approved_es": approved_es(plan), "skipped": skipped}
 
 
 # ── close month ───────────────────────────────────────────────────────────────
@@ -234,14 +263,16 @@ def approve_changes(mk: str, body: ApproveRequest, db: Session = Depends(get_db)
 def close_month(mk: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     plan = _owned_plan(db, user, mk)
     if plan.closed_date:
-        raise ApiError(400, "Month already closed")
+        raise ApiError(409, "month_closed")
     td = today_str()
-    for it in plan.items:
-        if not it.removed and not it.done:
-            it.done = True
-            it.done_date = td
-    db.commit()
-    approve(db, user.id, [p["key"] for p in pending_list(db, user.id, mk)], mk)
+    # Decision 05 Dec 2026: the app never completes items or approves changes on its own.
+    open_items = [it for it in plan.items if not it.removed and not it.done]
+    if open_items:
+        raise ApiError(409, "items_open", count=len(open_items))
+    pending = pending_list(db, user.id, mk)
+    if pending:
+        raise ApiError(409, "pending_changes", count=len(pending),
+                       hidden=sum(1 for p in pending if p["hidden"]))
     db.refresh(plan)
     plan.closed_date = td
     plan.closed_start_es = start_es(plan)
@@ -257,11 +288,14 @@ def update_plan(mk: str, body: dict, db: Session = Depends(get_db),
                 user: User = Depends(get_current_user)):
     plan = _owned_plan(db, user, mk)
     if plan.closed_date:
-        raise ApiError(400, "Month already closed")
+        raise ApiError(409, "month_closed")
     if "M" in body:
         if type(body["M"]) is not int or body["M"] < 0:
-            raise ApiError(422, "Invalid income")
-        plan.M = body["M"]
+            raise ApiError(422, "invalid_money")
+        _check_money(db, user, mk, body["M"])
+        if plan.M0 is None:
+            plan.M0 = plan.M
+        plan.M = body["M"]   # the difference from M0 waits as a pending change (HIS-35)
     db.commit()
     run_checks(db, user.id, mk)
     return _plan_out(plan, db, user.id, False)

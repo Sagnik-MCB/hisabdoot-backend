@@ -11,7 +11,8 @@ class MonthlyPlan(Base):
     id = Column(String, primary_key=True)
     user_id = user_fk()
     month_key = Column(String, nullable=False)  # "YYYY-MM", unique per user
-    M = Column(Integer, nullable=False)   # money in hand, paise
+    M = Column(Integer, nullable=False)   # money in hand, paise (current, may be corrected)
+    M0 = Column(Integer, nullable=True)   # money in hand when the plan was saved (HIS-30)
     saved_at = Column(String, nullable=False)  # ISO date string
     closed_date = Column(String, nullable=True)
     closed_start_es = Column(Integer, nullable=True)

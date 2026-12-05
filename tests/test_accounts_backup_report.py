@@ -1,5 +1,5 @@
 from app.services.report import _fmt, _short
-from tests.conftest import auth, onboard, register
+from tests.conftest import auth, make_plan, onboard, register
 
 API = "/api/v1"
 
@@ -14,6 +14,7 @@ def test_account_type_validation_and_archive(client):
                                                            "opening": -1}).status_code == 422
     acc = client.post(f"{API}/accounts", headers=h, json={"name": "SBI", "type": "bank", "opening": 1000}).json()
     assert acc["active"] is True and len(acc["id"]) == 32
+    make_plan(client, h, "2026-12")
     client.post(f"{API}/transactions", headers=h, json={
         "type": "expense", "amt": 100, "date": "2026-12-02", "acc": acc["id"]})
     assert client.get(f"{API}/accounts", headers=h).json()[-1]["balance"] == 900
@@ -28,8 +29,7 @@ def test_account_type_validation_and_archive(client):
 
 def _seed_some(client, h):
     acc = client.get(f"{API}/accounts", headers=h).json()[0]["id"]
-    client.post(f"{API}/plans", headers=h, json={"month_key": "2026-12", "M": 100000,
-                                                 "items": [{"name": "Food", "E": 50000}]})
+    make_plan(client, h, "2026-12", [{"name": "Food", "E": 50000}], M=100000)
     client.post(f"{API}/transactions", headers=h, json={
         "type": "expense", "amt": 1234, "date": "2026-12-02", "acc": acc, "note": "keep me"})
     client.post(f"{API}/contacts", headers=h, json={"name": "Maa", "phone": "1"})
@@ -102,6 +102,7 @@ def test_report_html_uses_full_amounts(client):
     t = register(client)
     h = auth(t)
     acc = client.get(f"{API}/accounts", headers=h).json()[0]["id"]
+    make_plan(client, h, "2026-12")
     client.post(f"{API}/transactions", headers=h, json={
         "type": "expense", "amt": 12345678, "date": "2026-12-02", "acc": acc})
     r = client.post(f"{API}/reports/html", headers=h, json={"kind": "month", "date": "2026-12-02"})
@@ -116,8 +117,7 @@ def test_plan_out_fields(client):
     h = auth(t)
     mk = today_str()[:7]
     acc = client.get(f"{API}/accounts", headers=h).json()[0]["id"]
-    plan = client.post(f"{API}/plans", headers=h, json={"month_key": mk, "M": 1000000,
-                                                        "items": [{"name": "Food", "E": 3000}]}).json()
+    plan = make_plan(client, h, mk, [{"name": "Food", "E": 3000}], M=1000000)
     assert plan["start_es"] == 997000 and plan["pending_delta"] == 0
     client.post(f"{API}/transactions", headers=h, json={
         "type": "expense", "amt": 5000, "date": today_str(), "acc": acc, "item_id": plan["items"][0]["id"]})

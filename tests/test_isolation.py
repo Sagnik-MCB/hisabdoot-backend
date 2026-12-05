@@ -1,4 +1,4 @@
-from tests.conftest import auth, register
+from tests.conftest import auth, make_plan, register
 
 API = "/api/v1"
 
@@ -12,8 +12,7 @@ def _setup_user_a(client):
     h = auth(a)
     acc = _first(client, a, "/accounts")
     cat = next(c for c in client.get(f"{API}/categories", headers=h).json() if c["kind"] == "expense")
-    plan = client.post(f"{API}/plans", headers=h, json={
-        "month_key": "2026-12", "M": 1000000, "items": [{"name": "Food", "E": 300000}]}).json()
+    plan = make_plan(client, h, "2026-12", [{"name": "Food", "E": 300000}], M=1000000)
     item = plan["items"][0]
     txn = client.post(f"{API}/transactions", headers=h, json={
         "type": "expense", "amt": 1000, "date": "2026-12-02", "acc": acc["id"],
@@ -46,7 +45,8 @@ def test_user_b_cannot_see_or_touch_user_a(client):
     assert client.delete(f"{API}/contacts/{contact['id']}", headers=hb).status_code == 404
     assert client.put(f"{API}/categories/{cat['id']}", headers=hb, json={"name": "x"}).status_code == 404
 
-    # B cannot reference A's ids
+    # B cannot reference A's ids (B's own plan exists, so only the reference check fails)
+    make_plan(client, hb, "2026-12")
     b_acc = b_accs[0]["id"]
     r = client.post(f"{API}/transactions", headers=hb, json={
         "type": "expense", "amt": 100, "date": "2026-12-02", "acc": acc["id"]})
@@ -61,23 +61,32 @@ def test_user_b_cannot_see_or_touch_user_a(client):
         "type": "expense", "name": "x", "amt": 1, "start": "2026-12-01", "cat": cat["id"], "acc": b_acc})
     assert r.status_code == 404
 
-    # B can create its own plan for the same month (unique per user)
-    r = client.post(f"{API}/plans", headers=hb, json={"month_key": "2026-12", "M": 5, "items": []})
-    assert r.status_code == 201
+    # B has its own plan for the same month (unique per user): a second one is refused
+    r = client.post(f"{API}/plans", headers=hb, json={"month_key": "2026-12", "M": 0, "items": []})
+    assert r.status_code == 409 and r.json()["detail"] == "plan_exists"
     # A's data untouched
     ha = auth(a)
     assert client.get(f"{API}/transactions/{txn['id']}", headers=ha).json()["amt"] == 1000
     assert client.get(f"{API}/plans/2026-12", headers=ha).json()["M"] == 1000000
 
 
-def test_create_plan_marks_only_own_pre_plan(client):
+def test_create_plan_marks_only_own_pre_plan(client, db):
+    from app.core.security import new_id
+    from app.models import Transaction, User
     a = register(client, "a@hisab.dev")
     b = register(client, "b@hisab.dev")
     acc_b = _first(client, b, "/accounts")["id"]
-    tb = client.post(f"{API}/transactions", headers=auth(b), json={
-        "type": "expense", "amt": 100, "date": "2026-12-02", "acc": acc_b}).json()
-    client.post(f"{API}/plans", headers=auth(a), json={"month_key": "2026-12", "M": 5, "items": []})
-    assert client.get(f"{API}/transactions/{tb['id']}", headers=auth(b)).json()["pre_plan"] is False
+    # entries need a plan now (decision 05 Dec 2026); a legacy row stands in for B's old entry
+    r = client.post(f"{API}/transactions", headers=auth(b), json={
+        "type": "expense", "amt": 100, "date": "2026-12-02", "acc": acc_b})
+    assert r.status_code == 422 and r.json()["detail"] == "no_plan_for_month"
+    uid_b = db.query(User).filter(User.email == "b@hisab.dev").one().id
+    tid = new_id()
+    db.add(Transaction(id=tid, user_id=uid_b, type="expense", amt=100, date="2026-12-02", time="10:00",
+                       acc=acc_b, note="", tags=[], hidden=False, oneoff=False, pre_plan=False))
+    db.commit()
+    make_plan(client, auth(a), "2026-12")
+    assert client.get(f"{API}/transactions/{tid}", headers=auth(b)).json()["pre_plan"] is False
 
 
 def test_new_user_gets_uuid_seed(client):

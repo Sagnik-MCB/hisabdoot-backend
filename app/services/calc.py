@@ -95,6 +95,20 @@ def total_balance(db: Session, user_id: str, upto: Optional[str] = None) -> int:
                for a in db.query(Account).filter(Account.user_id == user_id).all())
 
 
+def plan_month_balance(db: Session, user_id: str, mk: str) -> int:
+    """HIS-29: money held when the month starts = every account up to the day before the 1st."""
+    return total_balance(db, user_id, upto=add_days(f"{mk}-01", -1))
+
+
+def require_plan(db: Session, user_id: str, d: str) -> MonthlyPlan:
+    """Decision 05 Dec 2026: no entry is saved in a month that has no plan."""
+    from app.core.errors import ApiError
+    plan = get_plan(db, user_id, mk_of(d))
+    if not plan:
+        raise ApiError(422, "no_plan_for_month", month=mk_of(d))
+    return plan
+
+
 # ── transaction queries ───────────────────────────────────────────────────────
 
 def month_txns(db: Session, user_id: str, mk: str) -> List[Transaction]:
@@ -143,8 +157,13 @@ def commit(db: Session, user_id: str, mk: str, item: PlanItem) -> int:
     return x if item.done else max(item.E, x)
 
 
+def saved_m(plan: MonthlyPlan) -> int:
+    """Money in hand as saved with the plan. A later correction of M is a saving change (ES-13)."""
+    return plan.M0 if plan.M0 is not None else plan.M
+
+
 def start_es(plan: MonthlyPlan, db: Session = None) -> int:
-    return plan.M - sum(i.plan_e or 0 for i in plan.items if not i.removed)
+    return saved_m(plan) - sum(i.plan_e or 0 for i in plan.items if not i.removed)
 
 
 def approved_es(plan: MonthlyPlan, db: Session = None) -> int:
@@ -157,6 +176,8 @@ def targets(db: Session, user_id: str, mk: str) -> Dict[str, int]:
         return {}
     items = {it.id: it for it in plan.items}
     out: Dict[str, int] = {}
+    if plan.M != saved_m(plan):
+        out["m:plan"] = plan.M - saved_m(plan)
     for it in plan.items:
         out[f"i:{it.id}"] = (it.plan_e or 0) - commit(db, user_id, mk, it)
     for t in month_txns(db, user_id, mk):
@@ -283,7 +304,10 @@ def pending_list(db: Session, user_id: str, mk: str, today: Optional[str] = None
         hidden = False
         event_date = td
 
-        if key[0] == "i":
+        if key[0] == "m":
+            label = "Money in hand"
+            cause = "Money in hand corrected"
+        elif key[0] == "i":
             it = next((i for i in plan.items if i.id == item_id), None)
             label = it.name if it else "Item"
             if it:
@@ -294,10 +318,14 @@ def pending_list(db: Session, user_id: str, mk: str, today: Optional[str] = None
                     event_date = sorted(lx, key=lambda t: t.date)[-1].date
                 if it.removed:
                     cause = "Unused item removed"
-                elif it.done and x < it.E:
-                    cause = "Completed below estimate"
-                elif it.done and ap.get(key) and amt < 0 and x <= it.E:
-                    cause = "New spending on a completed item"
+                elif it.done:
+                    if not ap.get(key):
+                        cause = ("Completed below estimate" if x < it.E else
+                                 "Spending beyond estimate" if x > it.E else "Estimate changed")
+                    elif amt < 0:
+                        cause = "New spending on a completed item"
+                    else:
+                        cause = "Reversal: entry corrected"
                 elif x > it.E:
                     cause = "Reversal: entry corrected" if ap.get(key) and amt > 0 else "Spending beyond estimate"
                 elif it.plan_e is None and not ap.get(key):
