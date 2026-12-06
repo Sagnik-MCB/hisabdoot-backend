@@ -145,7 +145,8 @@ def test_hidden_needs_unlock(client):
     full = client.get(f"{API}/plans/2026-12?inc_hidden=true", headers=hu).json()
     hidden_item = next(i for i in full["items"] if i["hidden"])
     assert hidden_item["name"] == "Hidden item" and hidden_item["enc_name"] == "Y2lwaGVy"
-    assert full["approved_es"] == plan["approved_es"] == 700000  # BR-06: hidden amounts count
+    # HIS-43 (decision 06 Dec 2026): a hidden item counts nowhere, locked or unlocked
+    assert full["approved_es"] == plan["approved_es"] == 900000
 
     t_hidden = client.post(f"{API}/transactions", headers=h, json={
         "type": "expense", "amt": 500, "date": "2026-12-02", "acc": acc, "hidden": True,
@@ -169,4 +170,4 @@ def test_hidden_needs_unlock(client):
     assert client.post(f"{API}/reports/data", headers=h, json={"kind": "month", "date": "2026-12-02",
                                                                "inc_hidden": True}).status_code == 403
     rep = client.post(f"{API}/reports/data", headers=h, json={"kind": "month", "date": "2026-12-02"}).json()
-    assert rep["exp"] == 900 and rep["omitted"] is True
+    assert rep["exp"] == 900 and rep["omitted"] is False   # HIS-46: nothing tells it was left out

@@ -44,6 +44,34 @@ def unlock_state(x_unlock: Optional[str] = Header(None, alias="X-Unlock"),
     return bool(data and data.get("sub") == user.id)
 
 
+def unlock_method(x_unlock: Optional[str] = Header(None, alias="X-Unlock"),
+                  user: User = Depends(get_current_user)) -> Optional[str]:
+    """How the current unlock was made: password | pattern | bio, or None when not unlocked.
+    Tokens made before HIS-48 carry no method and count as password."""
+    if not x_unlock:
+        return None
+    try:
+        data = decode_token(x_unlock, "unlock")
+    except TokenExpired:
+        return None
+    if not data or data.get("sub") != user.id:
+        return None
+    return data.get("m") or "password"
+
+
+def ensure_strong_unlock(method: Optional[str]) -> None:
+    """HIS-48 (decision 06 Dec 2026): unhiding and lock settings need the password or biometric.
+    A pattern unlock only reveals hidden data."""
+    if method is None:
+        raise ApiError(403, "unlock_required")
+    if method == "pattern":
+        raise ApiError(403, "password_required")
+
+
+def require_strong_unlock(method: Optional[str] = Depends(unlock_method)) -> None:
+    ensure_strong_unlock(method)
+
+
 def require_unlocked(unlocked: bool = Depends(unlock_state)) -> None:
     if not unlocked:
         raise ApiError(403, "unlock_required")

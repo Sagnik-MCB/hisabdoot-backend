@@ -89,7 +89,9 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
     exp = sum(t.amt for t in tx if t.type == "expense")
     bal = inc - exp
     rate = round_half_up(Fraction((inc - exp) * 100, inc)) if inc else None
-    omitted = not inc_hidden and any(is_hidden(t) for t in all_txns)
+    # HIS-43/46: hidden entries count nowhere, so the balance and ES are shown as they are;
+    # nothing in the report tells that something was left out.
+    omitted = False
 
     # Group helper
     def group_by(lst, key_fn):

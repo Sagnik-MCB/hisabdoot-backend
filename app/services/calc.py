@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 import calendar
 from fractions import Fraction
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.models.plan import MonthlyPlan, PlanItem, PlanChange
 from app.models.transaction import Transaction
@@ -76,7 +76,10 @@ def account_balance(db: Session, user_id: str, acc_id: str, upto: Optional[str] 
                                      (Transaction.acc == acc_id) | (Transaction.to_acc == acc_id))
     if upto:
         q = q.filter(Transaction.date <= upto)
+    hid = hidden_item_ids(db, user_id)
     for t in q.all():
+        if not counts(t, hid):   # HIS-43: a hidden entry is as if it never existed
+            continue
         if t.type == "income" and t.acc == acc_id:
             b += t.amt
         elif t.type == "expense" and t.acc == acc_id:
@@ -123,6 +126,12 @@ def hidden_item_ids(db: Session, user_id: str) -> set:
                                                         PlanItem.hidden == True).all()}  # noqa: E712
 
 
+def counts(t: Transaction, hidden_items: set) -> bool:
+    """HIS-43 (decision 06 Dec 2026): a hidden entry, or an entry of a hidden item, counts
+    nowhere: not in balances, money in hand, ES, item spending, pending changes or alerts."""
+    return not t.hidden and not (t.item_id and t.item_id in hidden_items)
+
+
 def is_hidden(t: Transaction, db: Session) -> bool:
     """HD-05: a transaction is hidden when flagged, or when linked to a hidden plan item."""
     if t.hidden:
@@ -141,6 +150,7 @@ def spent_txns(db: Session, user_id: str, mk: str, item_id: str) -> List[Transac
         Transaction.item_id == item_id,
         Transaction.date.startswith(mk),
         Transaction.pre_plan == False,  # noqa: E712
+        Transaction.hidden == False,  # noqa: E712  HIS-43: a hidden entry is not spending
     ).all()
 
 
@@ -151,7 +161,7 @@ def spent(db: Session, user_id: str, mk: str, item_id: str) -> int:
 # ── committed / targets / ES formula ─────────────────────────────────────────
 
 def commit(db: Session, user_id: str, mk: str, item: PlanItem) -> int:
-    if item.removed:
+    if item.removed or item.hidden:
         return 0
     x = spent(db, user_id, mk, item.id)
     return x if item.done else max(item.E, x)
@@ -163,11 +173,38 @@ def saved_m(plan: MonthlyPlan) -> int:
 
 
 def start_es(plan: MonthlyPlan, db: Session = None) -> int:
-    return saved_m(plan) - sum(i.plan_e or 0 for i in plan.items if not i.removed)
+    """HIS-43: a hidden item's estimate is left out, as if it was never set."""
+    return saved_m(plan) - sum(i.plan_e or 0 for i in plan.items if not i.removed and not i.hidden)
+
+
+def hidden_keys(db: Optional[Session], plan: MonthlyPlan) -> set:
+    """Pending/approved change keys that belong to something hidden now (HIS-43).
+    Hiding takes its approved changes out of ES; unhiding brings them back."""
+    keys = {f"i:{it.id}" for it in plan.items if it.hidden}
+    if db is None:
+        return keys | {c.key for c in plan.changes if c.hidden and c.key.startswith("t:")}
+    hid = hidden_item_ids(db, plan.user_id)
+    tids = {c.key[2:] for c in plan.changes if c.key.startswith("t:")}
+    found = set()
+    if tids:
+        for t in db.query(Transaction).filter(Transaction.user_id == plan.user_id,
+                                              Transaction.id.in_(tids)).all():
+            found.add(t.id)
+            if not counts(t, hid):
+                keys.add(f"t:{t.id}")
+    for t in month_txns(db, plan.user_id, plan.month_key):
+        if not counts(t, hid):
+            keys.add(f"t:{t.id}")
+    # An approved change of a deleted entry keeps the hidden state it was approved with.
+    keys |= {c.key for c in plan.changes
+             if c.key.startswith("t:") and c.key[2:] not in found and c.hidden}
+    return keys
 
 
 def approved_es(plan: MonthlyPlan, db: Session = None) -> int:
-    return start_es(plan) + sum(c.amt for c in plan.changes)
+    db = db or object_session(plan)
+    hk = hidden_keys(db, plan)
+    return start_es(plan) + sum(c.amt for c in plan.changes if c.key not in hk)
 
 
 def targets(db: Session, user_id: str, mk: str) -> Dict[str, int]:
@@ -175,13 +212,16 @@ def targets(db: Session, user_id: str, mk: str) -> Dict[str, int]:
     if not plan:
         return {}
     items = {it.id: it for it in plan.items}
+    hid = hidden_item_ids(db, user_id)
     out: Dict[str, int] = {}
     if plan.M != saved_m(plan):
         out["m:plan"] = plan.M - saved_m(plan)
     for it in plan.items:
+        if it.hidden:   # HIS-43: as if the item was never set
+            continue
         out[f"i:{it.id}"] = (it.plan_e or 0) - commit(db, user_id, mk, it)
     for t in month_txns(db, user_id, mk):
-        if t.pre_plan:
+        if t.pre_plan or not counts(t, hid):
             continue
         if t.type == "income":
             out[f"t:{t.id}"] = t.amt
@@ -274,7 +314,7 @@ def forecast_es(db: Session, user_id: str, mk: str, today: Optional[str] = None)
         return 0
     v = formula_es(db, user_id, mk)
     for it in plan.items:
-        if it.removed or it.done:
+        if it.removed or it.done or it.hidden:
             continue
         s = item_stats(db, user_id, mk, it, today)
         v -= max(0, s["F"] - max(it.E, s["X"]))
@@ -293,7 +333,8 @@ def pending_list(db: Session, user_id: str, mk: str, today: Optional[str] = None
     for c in plan.changes:
         ap[c.key] = ap.get(c.key, 0) + c.amt
 
-    keys = set(list(tg.keys()) + list(ap.keys()))
+    # HIS-43/46: nothing hidden makes or shows a pending change, and none is counted.
+    keys = set(list(tg.keys()) + list(ap.keys())) - hidden_keys(db, plan)
     out = []
     for key in keys:
         amt = (tg.get(key, 0)) - (ap.get(key, 0))
@@ -419,7 +460,7 @@ def run_checks(db: Session, user_id: str, mk: str, prev_es: Optional[int] = None
             alerted.update(item.alerted)
 
     for it in plan.items:
-        if it.removed:
+        if it.removed or it.hidden:   # HIS-43: a hidden item raises no alert and no record
             continue
         s = item_stats(db, user_id, mk, it, td)
         for level in (() if closed else ("Overspend Risk", "Watch", "Critical", "Exceeded")):
@@ -453,6 +494,17 @@ def run_checks(db: Session, user_id: str, mk: str, prev_es: Optional[int] = None
                 existing.after = now_es
 
     if closed:
-        plan.closed_actual = sum(spent(db, user_id, mk, it.id) for it in plan.items)
+        refresh_closed(db, plan)
     db.commit()
     return fresh
+
+
+def refresh_closed(db: Session, plan: MonthlyPlan) -> None:
+    """A closed month's record follows later changes (backdated entry, hide, unhide)."""
+    if not plan.closed_date:
+        return
+    counted = [it for it in plan.items if not it.removed and not it.hidden]
+    plan.closed_actual = sum(spent(db, plan.user_id, plan.month_key, it.id) for it in counted)
+    plan.closed_estimates = sum(it.E for it in counted)
+    plan.closed_start_es = start_es(plan)
+    plan.closed_end_es = approved_es(plan, db)

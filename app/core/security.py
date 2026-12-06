@@ -136,8 +136,9 @@ def create_access_token(user_id: str, token_version: int = 0) -> str:
                         tv=token_version)
 
 
-def create_unlock_token(user_id: str) -> str:
-    return create_token(user_id, "unlock", timedelta(seconds=settings.UNLOCK_TOKEN_SECONDS))
+def create_unlock_token(user_id: str, method: str = "password") -> str:
+    """`m` says how the user unlocked (password | pattern | bio), see HIS-48."""
+    return create_token(user_id, "unlock", timedelta(seconds=settings.UNLOCK_TOKEN_SECONDS), m=method)
 
 
 class TokenExpired(Exception):
