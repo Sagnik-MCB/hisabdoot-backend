@@ -33,7 +33,7 @@ TABLES: List[tuple] = [
 ]
 
 # Settings fields that travel in a backup. Security material (hashes, keys, lockout) never does.
-SETTINGS_FIELDS = ["theme", "rem_count", "rem_start", "rem_gap", "rem_tone", "rem_tone_name",
+SETTINGS_FIELDS = ["theme", "rem_count", "rem_start", "rem_gap", "rem_morning", "rem_tone", "rem_tone_name",
                    "rem_perms", "backup_auto", "backup_last_at", "backup_last_kind",
                    "phone_face", "morning_pending", "days", "last_choice"]
 

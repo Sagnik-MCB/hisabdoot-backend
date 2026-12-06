@@ -17,13 +17,32 @@ def validate_pattern(v: Optional[str]) -> Optional[str]:
     return v
 
 
+HHMM_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+DAY_STATES = ("done", "none", "pending")
+
+
+def _hhmm(v: Optional[str]) -> Optional[str]:
+    if v is not None and not HHMM_RE.match(v):
+        raise ValueError("time must be HH:MM")
+    return v
+
+
 class RemindersUpdate(BaseModel):
-    rem_count: Optional[int] = None
+    """HIS-51/52/57/60. rem_count below 10 is refused in the endpoint (422 min_reminders)."""
+    model_config = ConfigDict(extra="forbid")
+    rem_count: Optional[int] = Field(default=None, le=30)
     rem_start: Optional[str] = None
-    rem_gap: Optional[int] = None
-    rem_tone: Optional[str] = None
-    rem_tone_name: Optional[str] = None
+    rem_gap: Optional[int] = Field(default=None, ge=5, le=60)
+    rem_morning: Optional[str] = None
+    rem_tone: Optional[str] = Field(default=None, max_length=500)       # content:// URI or ""
+    rem_tone_name: Optional[str] = Field(default=None, max_length=100)
     rem_perms: Optional[Dict[str, bool]] = None
+    _t = field_validator("rem_start", "rem_morning")(classmethod(lambda cls, v: _hhmm(v)))
+
+
+class PendingDayOut(BaseModel):
+    date: str
+    count: int          # visible entries on that date (hidden ones count nowhere)
 
 
 class SecurityUpdate(BaseModel):
@@ -105,6 +124,7 @@ class SettingsOut(BaseModel):
     rem_count: int
     rem_start: str
     rem_gap: int
+    rem_morning: str = "09:00"
     rem_tone: str
     rem_tone_name: str
     rem_perms: Dict[str, bool]
