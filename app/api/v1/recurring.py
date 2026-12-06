@@ -1,10 +1,10 @@
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import ensure_unlocked, get_current_user, unlock_state
+from app.core.deps import ensure_strong_unlock, ensure_unlocked, get_current_user, unlock_state, unlock_method
 from app.core.scope import check_refs, get_owned, q
 from app.core.security import new_id
 from app.models.recurring import RecurringEntry
@@ -77,9 +77,12 @@ def _owned(db, user, rec_id, unlocked) -> RecurringEntry:
 
 @router.put("/{rec_id}", response_model=RecurringOut)
 def update_recurring(rec_id: str, body: RecurringUpdate, db: Session = Depends(get_db),
-                     user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+                     user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state),
+                     method: Optional[str] = Depends(unlock_method)):
     r = _owned(db, user, rec_id, unlocked)
     data = body.model_dump(exclude_none=True)
+    if r.hidden and data.get("hidden") is False:
+        ensure_strong_unlock(method)   # HIS-48
     check_refs(db, user, cat=data.get("cat"), acc=data.get("acc"))
     for k, v in data.items():
         setattr(r, k, v)

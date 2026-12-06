@@ -5,7 +5,8 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings as cfg
 from app.core.database import get_db
-from app.core.deps import ensure_unlocked, get_current_user, require_unlocked, unlock_state
+from app.core.deps import (ensure_strong_unlock, get_current_user, require_strong_unlock,
+                           unlock_method)
 from app.core.errors import ApiError
 from app.core.security import (create_unlock_token, hash_secret, new_id, new_recovery_key,
                                normalize_recovery_key, pattern_legacy_value, verify_app_secret)
@@ -125,7 +126,7 @@ def update_reminders(body: RemindersUpdate, db: Session = Depends(get_db),
     return _out(s)
 
 
-@router.patch("/security", dependencies=[Depends(require_unlocked)])
+@router.patch("/security", dependencies=[Depends(require_strong_unlock)])
 def update_security(body: SecurityUpdate, db: Session = Depends(get_db),
                     s: AppSettings = Depends(_settings_dep)):
     for k, v in body.model_dump(exclude_none=True).items():
@@ -178,10 +179,10 @@ def unlock(body: UnlockIn, db: Session = Depends(get_db), user: User = Depends(g
         raise _register_fail(db, s)
     _reset_fails(s)
     db.commit()
-    return {"unlock_token": create_unlock_token(user.id), "expires_in": cfg.UNLOCK_TOKEN_SECONDS}
+    return {"unlock_token": create_unlock_token(user.id, body.method), "expires_in": cfg.UNLOCK_TOKEN_SECONDS}
 
 
-@router.post("/change-password", dependencies=[Depends(require_unlocked)])
+@router.post("/change-password", dependencies=[Depends(require_strong_unlock)])
 def change_password(body: ChangePasswordIn, db: Session = Depends(get_db),
                     s: AppSettings = Depends(_settings_dep)):
     if s.pw_hash and not _verify_password(s, body.current_password):
@@ -191,7 +192,7 @@ def change_password(body: ChangePasswordIn, db: Session = Depends(get_db),
     return {"ok": True}
 
 
-@router.post("/set-pattern", dependencies=[Depends(require_unlocked)])
+@router.post("/set-pattern", dependencies=[Depends(require_strong_unlock)])
 def set_pattern(body: SetPatternIn, db: Session = Depends(get_db),
                 s: AppSettings = Depends(_settings_dep)):
     s.pattern_hash = hash_secret(body.pattern) if body.pattern else ""
@@ -211,7 +212,7 @@ def recovery_initial(db: Session = Depends(get_db), s: AppSettings = Depends(_se
     return {"key": key}
 
 
-@router.post("/recovery-key/prepare", dependencies=[Depends(require_unlocked)])
+@router.post("/recovery-key/prepare", dependencies=[Depends(require_strong_unlock)])
 def recovery_prepare(db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
     key = new_recovery_key()
     s.pending_recovery_hash = hash_secret(normalize_recovery_key(key))
@@ -220,7 +221,7 @@ def recovery_prepare(db: Session = Depends(get_db), s: AppSettings = Depends(_se
     return {"key": key, "prepare_id": s.pending_recovery_id}
 
 
-@router.post("/recovery-key/commit", status_code=204, dependencies=[Depends(require_unlocked)])
+@router.post("/recovery-key/commit", status_code=204, dependencies=[Depends(require_strong_unlock)])
 def recovery_commit(body: RecoveryCommitIn, db: Session = Depends(get_db),
                     s: AppSettings = Depends(_settings_dep)):
     if not s.pending_recovery_id or body.prepare_id != s.pending_recovery_id:
@@ -260,10 +261,11 @@ def get_keys(s: AppSettings = Depends(_settings_dep)):
 
 @router.put("/keys", response_model=KeysOut)
 def put_keys(body: KeysIn, db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep),
-             unlocked: bool = Depends(unlock_state)):
-    # First upload (nothing stored yet) is allowed without unlock (onboarding); changes need unlock.
+             method: str | None = Depends(unlock_method)):
+    # First upload (nothing stored yet) is allowed without unlock (onboarding); changes need a
+    # password or biometric unlock (HIS-48).
     if any(getattr(s, k) for k in KEY_FIELDS):
-        ensure_unlocked(unlocked)
+        ensure_strong_unlock(method)
     for k, v in body.model_dump(exclude_unset=True).items():
         setattr(s, k, v)
     db.commit()
@@ -272,14 +274,14 @@ def put_keys(body: KeysIn, db: Session = Depends(get_db), s: AppSettings = Depen
 
 # ── biometric secret ─────────────────────────────────────────────────────────
 
-@router.post("/bio", dependencies=[Depends(require_unlocked)])
+@router.post("/bio", dependencies=[Depends(require_strong_unlock)])
 def set_bio(body: BioIn, db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
     s.bio_hash = hash_secret(body.secret)
     db.commit()
     return {"bio_enabled": True}
 
 
-@router.delete("/bio", status_code=204, dependencies=[Depends(require_unlocked)])
+@router.delete("/bio", status_code=204, dependencies=[Depends(require_strong_unlock)])
 def delete_bio(db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
     s.bio_hash = None
     db.commit()

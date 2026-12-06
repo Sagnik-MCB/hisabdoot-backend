@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import ensure_unlocked, get_current_user, unlock_state
+from app.core.deps import ensure_strong_unlock, ensure_unlocked, get_current_user, unlock_method, unlock_state
 from app.core.errors import ApiError
 from app.core.scope import q
 from app.core.security import new_id
@@ -15,8 +15,8 @@ from app.schemas.plan import (AlertOut, AlertReadRequest, ApproveRequest, Exceed
                               MonthlyPlanOut, PlanChangeOut, PlanItemCreate, PlanItemOut,
                               PlanItemUpdate)
 from app.services.calc import (approve, approved_es, forecast_es, formula_es, get_plan,
-                               item_stats, mk_of, pending_list, plan_month_balance, run_checks,
-                               spent, start_es, today_str)
+                               hidden_keys, item_stats, mk_of, pending_list, plan_month_balance,
+                               refresh_closed, run_checks, spent, start_es, today_str)
 
 router = APIRouter(prefix="/plans", tags=["plans"])
 
@@ -46,11 +46,12 @@ def _item_out(db: Session, user_id: str, mk: str, it: PlanItem) -> PlanItemOut:
 
 
 def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -> MonthlyPlanOut:
-    """Hidden items/changes/alerts/records are omitted unless unlocked (HD-04);
-    all ES figures always include hidden amounts (BR-06)."""
+    """Hidden items/changes/alerts/records are omitted unless unlocked (HD-04). No ES figure
+    and no count includes anything hidden (HIS-43/46, decision 06 Dec 2026)."""
     mk = plan.month_key
     vis = lambda hidden: show_hidden or not hidden  # noqa: E731
     hidden_ids = {it.id for it in plan.items if it.hidden}
+    hk = hidden_keys(db, plan)
     items = {it.id: it for it in plan.items}
     pending = pending_list(db, user_id, mk)
     pend_amt = {p["key"]: p["amt"] for p in pending}
@@ -68,7 +69,7 @@ def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -
         changes=[PlanChangeOut(id=c.id, key=c.key, amt=c.amt, cause=c.cause,
                                item_name=c.item_name or "", hidden=bool(c.hidden),
                                date=c.date, approved_at=c.approved_at, after=c.after)
-                 for c in plan.changes if vis(c.hidden)],
+                 for c in plan.changes if vis(c.key in hk)],
         alerts=[AlertOut(id=a.id, item_id=a.item_id, level=a.level, date=a.date, read=bool(a.read),
                          item_name=items[a.item_id].name if a.item_id in items else "",
                          amt=pend_amt.get(f"i:{a.item_id}", 0) if a.level == "Exceeded" else 0)
@@ -77,9 +78,9 @@ def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -
                                     over=e.over, before=e.before, after=e.after,
                                     hidden=bool(e.hidden), month_key=mk,
                                     now_over=(n := now_over(e.item_id)), corrected=n < e.over)
-                  for e in plan.exceeded if vis(e.hidden)],
+                  for e in plan.exceeded if vis(e.hidden or e.item_id in hidden_ids)],
         start_es=start_es(plan),
-        approved_es=approved_es(plan),
+        approved_es=approved_es(plan, db),
         formula_es=formula_es(db, user_id, mk),
         forecast_es=forecast_es(db, user_id, mk),
         pending_count=len(pending),
@@ -184,10 +185,13 @@ def add_item(mk: str, body: PlanItemCreate, db: Session = Depends(get_db),
 @router.put("/{mk}/items/{item_id}", response_model=PlanItemOut)
 @router.patch("/{mk}/items/{item_id}", response_model=PlanItemOut)
 def update_item(mk: str, item_id: str, body: PlanItemUpdate, db: Session = Depends(get_db),
-                user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+                user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state),
+                method: str | None = Depends(unlock_method)):
     plan = _owned_plan(db, user, mk)
     item = _owned_item(db, user, plan, item_id, unlocked)
     data = body.model_dump(exclude_unset=True)
+    if item.hidden and data.get("hidden") is False:
+        ensure_strong_unlock(method)   # HIS-48: unhiding needs the password or biometric
     data = {k: v for k, v in data.items() if v is not None or k.startswith("enc_")}
     if "E" in data and data["E"] <= 0:
         raise ApiError(422, "invalid_estimate")
@@ -263,7 +267,7 @@ def approve_changes(mk: str, body: ApproveRequest, db: Session = Depends(get_db)
         raise ApiError(409, "pending_changed", skipped=skipped)
     approve(db, user.id, keys, mk)
     db.refresh(plan)
-    return {"approved_es": approved_es(plan), "skipped": skipped}
+    return {"approved_es": approved_es(plan, db), "skipped": skipped}
 
 
 @router.post("/{mk}/alerts/read")
@@ -293,19 +297,15 @@ def close_month(mk: str, db: Session = Depends(get_db), user: User = Depends(get
     if mk >= mk_of(td):   # HIS-41 (decision 06 Dec 2026): only after the month has ended
         raise ApiError(409, "month_not_ended", month=mk)
     # Decision 05 Dec 2026: the app never completes items or approves changes on its own.
-    open_items = [it for it in plan.items if not it.removed and not it.done]
+    open_items = [it for it in plan.items if not it.removed and not it.done and not it.hidden]
     if open_items:
         raise ApiError(409, "items_open", count=len(open_items))
     pending = pending_list(db, user.id, mk)
-    if pending:
-        raise ApiError(409, "pending_changes", count=len(pending),
-                       hidden=sum(1 for p in pending if p["hidden"]))
+    if pending:   # HIS-46: hidden items make no pending change, so no hidden count is sent
+        raise ApiError(409, "pending_changes", count=len(pending))
     db.refresh(plan)
     plan.closed_date = td
-    plan.closed_start_es = start_es(plan)
-    plan.closed_end_es = approved_es(plan)
-    plan.closed_estimates = sum(it.E for it in plan.items if not it.removed)
-    plan.closed_actual = sum(spent(db, user.id, mk, it.id) for it in plan.items)
+    refresh_closed(db, plan)
     db.commit()
     return _plan_out(plan, db, user.id, False)
 

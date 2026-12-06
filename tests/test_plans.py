@@ -122,17 +122,19 @@ def test_close_needs_completed_items_and_no_pending(client):
     p = make_plan(client, h, prev, [{"name": "Food", "E": 3000},
                                     {"name": "", "E": 2000, "hidden": True, "enc_name": "eA=="}])
     r = client.post(f"{API}/plans/{prev}/close", headers=h)
-    assert r.status_code == 409 and r.json() == {"detail": "items_open", "count": 2}
+    # HIS-43: the hidden item counts nowhere, so it does not keep the month open
+    assert r.status_code == 409 and r.json() == {"detail": "items_open", "count": 1}
     full = client.get(f"{API}/plans/{prev}?inc_hidden=true", headers=hu).json()
     for it in full["items"]:
         client.post(f"{API}/plans/{prev}/items/{it['id']}/toggle-done", headers=hu)
     r = client.post(f"{API}/plans/{prev}/close", headers=h)
-    assert r.status_code == 409 and r.json() == {"detail": "pending_changes", "count": 2, "hidden": 1}
+    # HIS-46: no hidden count is sent; the hidden item made no pending change
+    assert r.status_code == 409 and r.json() == {"detail": "pending_changes", "count": 1}
     # nothing was approved by the failed close (ES-13)
     assert client.get(f"{API}/plans/{prev}", headers=h).json()["approved_es"] == p["approved_es"]
-    keys = [x["key"] for x in client.get(f"{API}/plans/{prev}/pending?inc_hidden=true", headers=hu).json()]
-    assert client.post(f"{API}/plans/{prev}/approve", headers=h, json={"keys": keys}).status_code == 403
-    client.post(f"{API}/plans/{prev}/approve", headers=hu, json={"keys": keys})
+    keys = [x["key"] for x in client.get(f"{API}/plans/{prev}/pending", headers=h).json()]
+    client.post(f"{API}/plans/{prev}/approve", headers=h, json={"keys": keys})
     c = client.post(f"{API}/plans/{prev}/close", headers=h)
-    assert c.status_code == 200 and c.json()["closed_end_es"] == p["approved_es"] + 5000
+    assert c.status_code == 200 and c.json()["closed_end_es"] == p["approved_es"] + 3000
+    assert c.json()["closed_estimates"] == 3000
     assert client.post(f"{API}/plans/{prev}/close", headers=h).status_code == 409

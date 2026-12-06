@@ -6,7 +6,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import ensure_unlocked, get_current_user, unlock_state
+from app.core.deps import ensure_strong_unlock, ensure_unlocked, get_current_user, unlock_method, unlock_state
 from app.core.errors import ApiError
 from app.core.scope import check_refs, get_owned, q
 from app.core.security import new_id
@@ -183,8 +183,10 @@ def get_transaction(txn_id: str, db: Session = Depends(get_db),
 @router.put("/{txn_id}", response_model=TransactionOut)
 @router.patch("/{txn_id}", response_model=TransactionOut)
 def update_transaction(txn_id: str, body: TransactionUpdate, db: Session = Depends(get_db),
-                       user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+                       user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state),
+                       method: Optional[str] = Depends(unlock_method)):
     t = _get_visible(db, user, txn_id, unlocked)
+    was_hidden = is_hidden(t, db)
     data = _clean_refs(body.model_dump(exclude_unset=True))
     # null clears a reference (HIS-26: edit can remove a category or estimate item)
     data = {k: v for k, v in data.items() if v is not None or k in REF_FIELDS or k.startswith("enc_")}
@@ -200,6 +202,10 @@ def update_transaction(txn_id: str, body: TransactionUpdate, db: Session = Depen
     data.update(_normalise(db, user, merged))
     if mk_of(merged["date"]) != mk_of(t.date):
         require_plan(db, user.id, merged["date"])   # moving into a month needs its plan
+    if was_hidden:   # HIS-48: unhiding (flag off, or moved off a hidden item) needs a strong unlock
+        will_hide = bool(merged.get("hidden")) or (merged.get("item_id") in hidden_item_ids(db, user.id))
+        if not will_hide:
+            ensure_strong_unlock(method)
     old_mk = mk_of(t.date)
     prev = formula_es(db, user.id, old_mk)
     for k, v in data.items():
