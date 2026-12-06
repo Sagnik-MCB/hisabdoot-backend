@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 import calendar
 from fractions import Fraction
 
+from sqlalchemy import event
 from sqlalchemy.orm import Session, object_session
 
 from app.models.plan import MonthlyPlan, PlanItem, PlanChange
@@ -59,6 +60,28 @@ def round_half_up(v) -> int:
     return -int((-f + Fraction(1, 2)) // 1)
 
 
+# ── per-session read cache (HIS-97) ──────────────────────────────────────────
+# One request recomputes ES, forecast, alerts and pending changes, and each of those asked the
+# database for the same month's entries again (once per item). The rows are now read once per
+# session and reused until anything is written: every flush, commit or rollback clears it.
+
+_CACHE_KEY = "calc_cache"
+
+
+def _cache(db: Session) -> dict:
+    if db.new or db.dirty or db.deleted:
+        db.flush()   # unsaved edits must be visible; the flush also clears the cache
+    return db.info.setdefault(_CACHE_KEY, {})
+
+
+def _clear_cache(session, *_args) -> None:
+    session.info.pop(_CACHE_KEY, None)
+
+
+for _ev in ("after_flush", "after_commit", "after_rollback", "after_soft_rollback"):
+    event.listen(Session, _ev, _clear_cache)
+
+
 # ── plan / balance helpers (all scoped by user_id) ───────────────────────────
 
 def get_plan(db: Session, user_id: str, mk: str) -> Optional[MonthlyPlan]:
@@ -66,36 +89,44 @@ def get_plan(db: Session, user_id: str, mk: str) -> Optional[MonthlyPlan]:
                                         MonthlyPlan.month_key == mk).first()
 
 
-def account_balance(db: Session, user_id: str, acc_id: str, upto: Optional[str] = None) -> int:
+def balances(db: Session, user_id: str, upto: Optional[str] = None) -> Dict[str, int]:
+    """Every account's balance from one read of the entries (HIS-97). Hidden entries count
+    nowhere (HIS-43)."""
     from app.models.account import Account
-    acc = db.query(Account).filter(Account.user_id == user_id, Account.id == acc_id).first()
-    if not acc:
-        return 0
-    b = acc.opening or 0
-    q = db.query(Transaction).filter(Transaction.user_id == user_id,
-                                     (Transaction.acc == acc_id) | (Transaction.to_acc == acc_id))
+    c = _cache(db)
+    key = ("bal", user_id, upto)
+    if key in c:
+        return c[key]
+    out = {a_id: (op or 0) for a_id, op in
+           db.query(Account.id, Account.opening).filter(Account.user_id == user_id).all()}
+    qq = db.query(Transaction.type, Transaction.amt, Transaction.acc, Transaction.to_acc,
+                  Transaction.item_id).filter(Transaction.user_id == user_id,
+                                              Transaction.hidden == False)  # noqa: E712
     if upto:
-        q = q.filter(Transaction.date <= upto)
+        qq = qq.filter(Transaction.date <= upto)
     hid = hidden_item_ids(db, user_id)
-    for t in q.all():
-        if not counts(t, hid):   # HIS-43: a hidden entry is as if it never existed
+    for typ, amt, acc, to_acc, item_id in qq.all():
+        if item_id and item_id in hid:
             continue
-        if t.type == "income" and t.acc == acc_id:
-            b += t.amt
-        elif t.type == "expense" and t.acc == acc_id:
-            b -= t.amt
-        elif t.type == "transfer":
-            if t.acc == acc_id:
-                b -= t.amt
-            if t.to_acc == acc_id:
-                b += t.amt
-    return b
+        if typ == "income" and acc in out:
+            out[acc] += amt
+        elif typ == "expense" and acc in out:
+            out[acc] -= amt
+        elif typ == "transfer":
+            if acc in out:
+                out[acc] -= amt
+            if to_acc in out:
+                out[to_acc] += amt
+    c[key] = out
+    return out
+
+
+def account_balance(db: Session, user_id: str, acc_id: str, upto: Optional[str] = None) -> int:
+    return balances(db, user_id, upto).get(acc_id, 0)
 
 
 def total_balance(db: Session, user_id: str, upto: Optional[str] = None) -> int:
-    from app.models.account import Account
-    return sum(account_balance(db, user_id, a.id, upto)
-               for a in db.query(Account).filter(Account.user_id == user_id).all())
+    return sum(balances(db, user_id, upto).values())
 
 
 def plan_month_balance(db: Session, user_id: str, mk: str) -> int:
@@ -115,15 +146,24 @@ def require_plan(db: Session, user_id: str, d: str) -> MonthlyPlan:
 # ── transaction queries ───────────────────────────────────────────────────────
 
 def month_txns(db: Session, user_id: str, mk: str) -> List[Transaction]:
-    return db.query(Transaction).filter(
-        Transaction.user_id == user_id,
-        Transaction.date.startswith(mk),
-    ).all()
+    c = _cache(db)
+    key = ("month", user_id, mk)
+    if key not in c:
+        # a range instead of LIKE so the (user_id, date) index is used
+        c[key] = db.query(Transaction).filter(
+            Transaction.user_id == user_id,
+            Transaction.date >= f"{mk}-01", Transaction.date <= f"{mk}-31",
+        ).all()
+    return c[key]
 
 
 def hidden_item_ids(db: Session, user_id: str) -> set:
-    return {i for (i,) in db.query(PlanItem.id).filter(PlanItem.user_id == user_id,
-                                                        PlanItem.hidden == True).all()}  # noqa: E712
+    c = _cache(db)
+    key = ("hid", user_id)
+    if key not in c:
+        c[key] = {i for (i,) in db.query(PlanItem.id).filter(PlanItem.user_id == user_id,
+                                                              PlanItem.hidden == True).all()}  # noqa: E712
+    return c[key]
 
 
 def counts(t: Transaction, hidden_items: set) -> bool:
@@ -137,21 +177,22 @@ def is_hidden(t: Transaction, db: Session) -> bool:
     if t.hidden:
         return True
     if t.item_id:
-        item = db.query(PlanItem).filter(PlanItem.id == t.item_id,
-                                         PlanItem.user_id == t.user_id).first()
-        return bool(item and item.hidden)
+        return t.item_id in hidden_item_ids(db, t.user_id)
     return False
 
 
 def spent_txns(db: Session, user_id: str, mk: str, item_id: str) -> List[Transaction]:
-    return db.query(Transaction).filter(
-        Transaction.user_id == user_id,
-        Transaction.type == "expense",
-        Transaction.item_id == item_id,
-        Transaction.date.startswith(mk),
-        Transaction.pre_plan == False,  # noqa: E712
-        Transaction.hidden == False,  # noqa: E712  HIS-43: a hidden entry is not spending
-    ).all()
+    """Expenses on an item in a month, from the cached month rows (HIS-97).
+    HIS-43: a hidden entry is not spending; entries recorded before the plan do not count."""
+    c = _cache(db)
+    key = ("spent", user_id, mk)
+    if key not in c:
+        by_item: Dict[str, List[Transaction]] = {}
+        for t in month_txns(db, user_id, mk):
+            if t.type == "expense" and t.item_id and not t.pre_plan and not t.hidden:
+                by_item.setdefault(t.item_id, []).append(t)
+        c[key] = by_item
+    return list(c[key].get(item_id, []))
 
 
 def spent(db: Session, user_id: str, mk: str, item_id: str) -> int:
