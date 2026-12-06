@@ -35,8 +35,9 @@ class AppSettings(Base):
     rem_count = Column(Integer, default=10)
     rem_start = Column(String, default="21:00")
     rem_gap = Column(Integer, default=15)
-    rem_tone = Column(String, default="radar")
-    rem_tone_name = Column(String, default="Radar")
+    rem_morning = Column(String, default="09:00")   # HIS-57: reminder after a Pending day
+    rem_tone = Column(String, default="")          # HIS-60: phone tone URI; "" = default alarm
+    rem_tone_name = Column(String, default="Default alarm")
     rem_perms = Column(JSON, default=lambda: {"notif": True, "exact": True, "dnd": False, "battery": False})
     # Backup
     backup_auto = Column(Boolean, default=True)

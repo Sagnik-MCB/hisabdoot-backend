@@ -1,4 +1,6 @@
 import time
+from datetime import date
+from typing import Dict, List
 
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy.orm import Session
@@ -11,14 +13,18 @@ from app.core.errors import ApiError
 from app.core.security import (create_unlock_token, hash_secret, new_id, new_recovery_key,
                                normalize_recovery_key, pattern_legacy_value, verify_app_secret)
 from app.models.settings import AppSettings
+from app.models.transaction import Transaction
 from app.models.user import User
-from app.schemas.settings import (BioIn, ChangePasswordIn, KeysIn, KeysOut, OnboardIn, OnboardOut,
-                                  RecoveryCommitIn, RemindersUpdate, ResetPasswordIn, SecurityUpdate,
-                                  SetPatternIn, SettingsOut, UnlockIn)
+from app.schemas.settings import (DAY_STATES, BioIn, ChangePasswordIn, KeysIn, KeysOut, OnboardIn,
+                                  OnboardOut, PendingDayOut, RecoveryCommitIn, RemindersUpdate,
+                                  ResetPasswordIn, SecurityUpdate, SetPatternIn, SettingsOut,
+                                  UnlockIn)
+from app.services.calc import counts, hidden_item_ids, today_str
 from app.services.seed import ensure_settings
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
+MIN_REMINDERS = 10
 KEY_FIELDS = ("kdf_iter", "salt_pw", "wrapped_dek_pw", "salt_rk", "wrapped_dek_rk")
 
 
@@ -36,13 +42,21 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _tone(s: AppSettings):
+    if s.rem_tone and "://" in s.rem_tone:
+        return s.rem_tone, s.rem_tone_name or "Phone tone"
+    return "", "Default alarm"
+
+
 def _out(s: AppSettings) -> SettingsOut:
     return SettingsOut(
         theme=s.theme or "auto", app_lock=bool(s.app_lock),
         finger=s.finger is not False, face=s.face is not False,
         rem_count=s.rem_count if s.rem_count is not None else 10,
         rem_start=s.rem_start or "21:00", rem_gap=s.rem_gap if s.rem_gap is not None else 15,
-        rem_tone=s.rem_tone or "radar", rem_tone_name=s.rem_tone_name or "Radar",
+        rem_morning=s.rem_morning or "09:00",
+        # the prototype's tone ids (e.g. "radar") are not phone tones: show the default alarm
+        rem_tone=_tone(s)[0], rem_tone_name=_tone(s)[1],
         rem_perms=s.rem_perms or {"notif": True, "exact": True, "dnd": False, "battery": False},
         backup_auto=s.backup_auto is not False, backup_last_at=s.backup_last_at,
         backup_last_kind=s.backup_last_kind,
@@ -120,6 +134,8 @@ def set_theme(theme: str, db: Session = Depends(get_db), s: AppSettings = Depend
 @router.patch("/reminders", response_model=SettingsOut)
 def update_reminders(body: RemindersUpdate, db: Session = Depends(get_db),
                      s: AppSettings = Depends(_settings_dep)):
+    if body.rem_count is not None and body.rem_count < MIN_REMINDERS:
+        raise ApiError(422, "min_reminders")       # HIS-51: can be raised, never below 10
     for k, v in body.model_dump(exclude_none=True).items():
         setattr(s, k, v)
     db.commit()
@@ -135,11 +151,48 @@ def update_security(body: SecurityUpdate, db: Session = Depends(get_db),
     return {"ok": True}
 
 
+def _visible_counts(db: Session, user_id: str, dates) -> dict:
+    """Visible entries per date: a hidden entry or an entry of a hidden item counts nowhere."""
+    dates = list(dates)
+    if not dates:
+        return {}
+    hidden = hidden_item_ids(db, user_id)
+    out = {d: 0 for d in dates}
+    for t in db.query(Transaction).filter(Transaction.user_id == user_id,
+                                          Transaction.date.in_(dates)).all():
+        if counts(t, hidden):
+            out[t.date] += 1
+    return out
+
+
 @router.patch("/days")
-def update_days(days: dict, db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
-    s.days = {**(s.days or {}), **days}
+def update_days(days: Dict[str, str], db: Session = Depends(get_db),
+                s: AppSettings = Depends(_settings_dep)):
+    """HIS-54/57/58: {date: done|none|pending}. "none" on a day that has visible entries is
+    stored as "done" (decision 06 Dec 2026); nothing is deleted."""
+    today = today_str()
+    for d, v in days.items():
+        try:
+            ok = date.fromisoformat(d).isoformat() == d
+        except ValueError:
+            ok = False
+        if not ok or v not in DAY_STATES:
+            raise ApiError(422, "validation_error")
+        if d > today:
+            raise ApiError(422, "future_date")
+    n = _visible_counts(db, s.user_id, [d for d, v in days.items() if v == "none"])
+    clean = {d: ("done" if v == "none" and n.get(d) else v) for d, v in days.items()}
+    s.days = {**(s.days or {}), **clean}
     db.commit()
     return s.days
+
+
+@router.get("/pending-days", response_model=List[PendingDayOut])
+def pending_days(db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
+    """HIS-58: days still Pending, oldest first, with their visible entry count."""
+    ds = sorted(d for d, v in (s.days or {}).items() if v == "pending")
+    n = _visible_counts(db, s.user_id, ds)
+    return [PendingDayOut(date=d, count=n[d]) for d in ds]
 
 
 @router.patch("/last-choice")
