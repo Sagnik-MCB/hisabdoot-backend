@@ -142,6 +142,11 @@ class MonthlyPlanOut(BaseModel):
     forecast_es: int = 0
     pending_count: int = 0
     pending_delta: int = 0        # sum of all pending change amounts (incl. hidden, BR-06)
+    # HIS-87 (RM-10): days marked Pending, so budgets and forecasts may be off
+    pending_days: int = 0         # in this month, up to today
+    pending_days_total: int = 0   # in any month
+    # HIS-97: the pending changes come with the plan (one request on app open, not two)
+    pending: List[dict] = []
 
     class Config:
         from_attributes = True

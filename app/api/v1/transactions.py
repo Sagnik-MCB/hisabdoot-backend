@@ -13,10 +13,13 @@ from app.core.security import new_id
 from app.models.account import Account
 from app.models.category import Category, Subcategory
 from app.models.plan import MonthlyPlan, PlanItem
-from app.models.transaction import Transaction, TransactionTrash
+from app.models.transaction import EntryPhoto, Transaction, TransactionTrash
 from app.models.user import User
-from app.schemas.transaction import TransactionCreate, TransactionOut, TransactionUpdate
-from app.services.calc import (formula_es, hidden_item_ids, is_hidden, mk_of, require_plan,
+from app.schemas.transaction import (PHOTO_MAX_B64, PHOTO_MIMES, PhotoIn, PhotoOut, PreviewIn, PreviewItem,
+                                     PreviewOut, PreviewSide, TransactionCreate,
+                                     TransactionOut, TransactionUpdate)
+from app.services.calc import (forecast_es, formula_es, get_plan, hidden_item_ids, is_hidden, item_stats,
+                               mk_of, require_plan,
                                run_checks, today_str)
 
 router = APIRouter(prefix="/transactions", tags=["transactions"])
@@ -126,7 +129,16 @@ def list_transactions(
         hid = hidden_item_ids(db, user.id)  # HD-05: entries of a hidden plan item are hidden too
         if hid:
             qq = qq.filter(or_(Transaction.item_id.is_(None), Transaction.item_id.notin_(hid)))
-    txns = qq.order_by(Transaction.date.desc(), Transaction.time.desc(), Transaction.id).all()
+    qq = qq.order_by(Transaction.date.desc(), Transaction.time.desc(), Transaction.id)
+    if not (text and text.strip()) and not (tag and tag.strip()):
+        # HIS-97: count and page in SQL; no need to load 20,000 rows for one screen
+        response.headers["X-Total-Count"] = str(qq.count())
+        if offset:
+            qq = qq.offset(offset)
+        if limit:
+            qq = qq.limit(limit)
+        return _with_photo_flags(db, user, qq.all())
+    txns = qq.all()
 
     # Text and tag matching run in Python: tags are a JSON list (same on Postgres and SQLite)
     # and names live in other tables. Encrypted notes are matched on the client after decrypt.
@@ -144,7 +156,36 @@ def list_transactions(
         txns = [t for t in txns if any(tl == (g or "").lower() for g in (t.tags or []))]
 
     response.headers["X-Total-Count"] = str(len(txns))
-    return txns[offset:offset + limit] if limit else txns[offset:]
+    return _with_photo_flags(db, user, txns[offset:offset + limit] if limit else txns[offset:])
+
+
+def _with_photo_flags(db: Session, user: User, txns: list) -> list:
+    """HIS-79: has_photo for a page of entries in one query."""
+    if txns:
+        ids = [t.id for t in txns]
+        have = set()
+        for i in range(0, len(ids), 500):
+            have |= {r for (r,) in q(db, EntryPhoto, user).filter(EntryPhoto.txn_id.in_(ids[i:i + 500]))
+                     .with_entities(EntryPhoto.txn_id).all()}
+        for t in txns:
+            t.has_photo = t.id in have
+    return txns
+
+
+@router.get("/tags", response_model=List[str])
+def list_tags(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """HIS-94: distinct tags on visible entries, for the report filter (case-insensitive)."""
+    seen: dict = {}
+    hid = hidden_item_ids(db, user.id)
+    rows = (q(db, Transaction, user).filter(Transaction.hidden == False)  # noqa: E712
+            .with_entities(Transaction.tags, Transaction.item_id).all())
+    for tags, item in rows:
+        if item in hid:
+            continue
+        for g in tags or []:
+            if g and g.lower() not in seen:
+                seen[g.lower()] = g
+    return sorted(seen.values(), key=str.lower)
 
 
 # ── create / read / update ───────────────────────────────────────────────────
@@ -167,6 +208,51 @@ def create_transaction(body: TransactionCreate, db: Session = Depends(get_db),
     return t
 
 
+def _item_view(s: dict, it: PlanItem) -> dict:
+    left = 0 if it.done else (s["limit"] - s["today_spent"] if it.type == "daily" else s["remaining"])
+    return {"spent": s["X"], "remaining": s["remaining"], "limit": s["limit"], "can": s["can"],
+            "today_left": left, "forecast": s["F"], "status": s["status"]}
+
+
+@router.post("/preview", response_model=PreviewOut)
+def preview_transaction(body: PreviewIn, db: Session = Depends(get_db),
+                        user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    """HIS-86 (ES-07): the effect of an entry before it is saved, from the same engine that
+    saves it. The entry is written inside the request's transaction, measured, and rolled
+    back: nothing is saved and no alert is raised."""
+    data = _clean_refs(body.model_dump(exclude={"id", "replace_id"}))
+    old = None
+    if body.replace_id:
+        old = _get_visible(db, user, body.replace_id, unlocked)
+        data = {**_row_of(old), **{k: v for k, v in data.items() if v is not None or k in REF_FIELDS}}
+        data.pop("id", None); data.pop("user_id", None)
+    data.update(_normalise(db, user, data))
+    mk = mk_of(data["date"])
+    plan = require_plan(db, user.id, data["date"])
+    item_ids = [i for i in {data.get("item_id"), old.item_id if old else None} if i]
+    items = {it.id: it for it in plan.items if it.id in item_ids and not it.removed and not it.hidden}
+
+    def side():
+        return (PreviewSide(formula_es=formula_es(db, user.id, mk), forecast_es=forecast_es(db, user.id, mk)),
+                {i: _item_view(item_stats(db, user.id, mk, it), it) for i, it in items.items()})
+    try:
+        b, b_items = side()
+        if old is not None:
+            for k, v in data.items():
+                if k in Transaction.__table__.columns:
+                    setattr(old, k, v)
+        else:
+            db.add(Transaction(id=new_id(), user_id=user.id,
+                               **{k: v for k, v in data.items() if k in Transaction.__table__.columns}))
+        db.flush()
+        a, a_items = side()
+    finally:
+        db.rollback()   # nothing changes until the entry is saved (ES-07)
+    return PreviewOut(month_key=mk, before=b, after=a,
+                      items=[PreviewItem(id=i, name=it.name, before=b_items[i], after=a_items[i])
+                             for i, it in items.items()])
+
+
 def _get_visible(db: Session, user: User, txn_id: str, unlocked: bool) -> Transaction:
     t = get_owned(db, Transaction, txn_id, user)
     if is_hidden(t, db):
@@ -177,7 +263,7 @@ def _get_visible(db: Session, user: User, txn_id: str, unlocked: bool) -> Transa
 @router.get("/{txn_id}", response_model=TransactionOut)
 def get_transaction(txn_id: str, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
-    return _get_visible(db, user, txn_id, unlocked)
+    return _with_photo_flags(db, user, [_get_visible(db, user, txn_id, unlocked)])[0]
 
 
 @router.put("/{txn_id}", response_model=TransactionOut)
@@ -206,6 +292,11 @@ def update_transaction(txn_id: str, body: TransactionUpdate, db: Session = Depen
         will_hide = bool(merged.get("hidden")) or (merged.get("item_id") in hidden_item_ids(db, user.id))
         if not will_hide:
             ensure_strong_unlock(method)
+    will_hide_now = bool(merged.get("hidden")) or (merged.get("item_id") in hidden_item_ids(db, user.id))
+    if will_hide_now and not was_hidden:
+        p = q(db, EntryPhoto, user).filter(EntryPhoto.txn_id == t.id).first()
+        if p is not None and not p.enc:   # HIS-79: encrypt the photo before hiding the entry
+            raise ApiError(409, "photo_not_encrypted")
     old_mk = mk_of(t.date)
     prev = formula_es(db, user.id, old_mk)
     for k, v in data.items():
@@ -217,7 +308,7 @@ def update_transaction(txn_id: str, body: TransactionUpdate, db: Session = Depen
         run_checks(db, user.id, old_mk)
     db.refresh(t)
     t.new_alerts = fresh
-    return t
+    return _with_photo_flags(db, user, [t])[0]
 
 
 # ── delete / undo (HIS-26) ───────────────────────────────────────────────────
@@ -228,8 +319,11 @@ def _now_iso() -> str:
 
 def _purge_trash(db: Session, user: User) -> None:
     cutoff = (datetime.now(timezone.utc) - TRASH_TTL).isoformat(timespec="seconds")
-    q(db, TransactionTrash, user).filter(TransactionTrash.deleted_at < cutoff).delete(
-        synchronize_session=False)
+    old = q(db, TransactionTrash, user).filter(TransactionTrash.deleted_at < cutoff)
+    ids = [i for (i,) in old.with_entities(TransactionTrash.id).all()]
+    if ids:   # HIS-79: a photo outlives its entry only while the entry can be undone
+        q(db, EntryPhoto, user).filter(EntryPhoto.txn_id.in_(ids)).delete(synchronize_session=False)
+    old.delete(synchronize_session=False)
 
 
 @router.delete("/{txn_id}", status_code=204)
@@ -273,4 +367,54 @@ def restore_transaction(txn_id: str, db: Session = Depends(get_db),
     fresh = run_checks(db, user.id, mk, prev)
     db.refresh(t)
     t.new_alerts = fresh   # HIS-38: shown once as a toast
-    return t
+    return _with_photo_flags(db, user, [t])[0]
+
+
+# ── bill photo (HIS-79) ──────────────────────────────────────────────────────
+
+@router.put("/{txn_id}/photo", response_model=PhotoOut)
+def put_photo(txn_id: str, body: PhotoIn, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    t = _get_visible(db, user, txn_id, unlocked)
+    if body.mime not in PHOTO_MIMES:
+        raise ApiError(422, "photo_type")
+    # An encrypted photo is allowed on any entry (the app encrypts before hiding an entry);
+    # a hidden entry only takes ciphertext (HD-11: the server never sees it plain).
+    enc = bool(body.enc_data)
+    blob = body.enc_data if enc else body.data
+    if not blob:
+        raise ApiError(422, "photo_required")
+    if not enc and is_hidden(t, db):
+        raise ApiError(422, "photo_must_be_encrypted")
+    if len(blob) > PHOTO_MAX_B64:
+        raise ApiError(413, "photo_too_large")
+    p = q(db, EntryPhoto, user).filter(EntryPhoto.txn_id == t.id).first()
+    if p is None:
+        p = EntryPhoto(id=new_id(), user_id=user.id, txn_id=t.id, created_at=_now_iso())
+        db.add(p)
+    p.mime, p.data, p.enc, p.created_at = body.mime, blob, enc, _now_iso()
+    db.commit()
+    return _photo_out(p)
+
+
+def _photo_out(p: EntryPhoto) -> PhotoOut:
+    return PhotoOut(txn_id=p.txn_id, mime=p.mime,
+                    data=None if p.enc else p.data, enc_data=p.data if p.enc else None)
+
+
+@router.get("/{txn_id}/photo", response_model=PhotoOut)
+def get_photo(txn_id: str, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    t = _get_visible(db, user, txn_id, unlocked)
+    p = q(db, EntryPhoto, user).filter(EntryPhoto.txn_id == t.id).first()
+    if p is None:
+        raise ApiError(404, "no_photo")
+    return _photo_out(p)
+
+
+@router.delete("/{txn_id}/photo", status_code=204)
+def delete_photo(txn_id: str, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    t = _get_visible(db, user, txn_id, unlocked)
+    q(db, EntryPhoto, user).filter(EntryPhoto.txn_id == t.id).delete(synchronize_session=False)
+    db.commit()

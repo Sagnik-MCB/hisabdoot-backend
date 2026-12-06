@@ -15,8 +15,9 @@ from app.core.deps import get_current_user, require_unlocked
 from app.core.errors import ApiError
 from app.models import (Account, Alert, AppSettings, Category, Contact, ExceededRecord,
                         MonthlyPlan, PlanChange, PlanItem, RecurringEntry, ShareHistory,
-                        Subcategory, Transaction, TransactionTrash)
+                        Subcategory, Transaction, TransactionTrash, EntryPhoto)
 from app.models.user import User
+from app.schemas.transaction import PHOTO_MAX_B64
 from app.services.calc import today_str
 from app.services.seed import ensure_settings
 
@@ -30,6 +31,7 @@ TABLES: List[tuple] = [
     ("recurring", RecurringEntry), ("contacts", Contact), ("share_history", ShareHistory),
     ("plans", MonthlyPlan), ("plan_items", PlanItem), ("transactions", Transaction),
     ("plan_changes", PlanChange), ("exceeded", ExceededRecord), ("alerts", Alert),
+    ("photos", EntryPhoto),   # HIS-79: bill photos travel in the backup (decision 06 Dec 2026)
 ]
 
 # Settings fields that travel in a backup. Security material (hashes, keys, lockout) never does.
@@ -137,6 +139,13 @@ def _validate(raw: dict) -> Dict[str, List[dict]]:
     ref("transactions", "sub", "subcategories")
     ref("transactions", "item_id", "plan_items")
     ref("transactions", "rec_id", "recurring")
+    ref("photos", "txn_id", "transactions", nullable=False)
+    txn_ids = [p["txn_id"] for p in out["photos"]]
+    if len(txn_ids) != len(set(txn_ids)):
+        raise _invalid("two photos for one entry")
+    for p in out["photos"]:
+        if len(p["data"]) > PHOTO_MAX_B64:
+            raise _invalid("photo too large")
     months = [p["month_key"] for p in out["plans"]]
     if len(months) != len(set(months)):
         raise _invalid("duplicate month_key in plans")
@@ -155,6 +164,8 @@ def import_backup(raw: dict = Body(...), db: Session = Depends(get_db),
         # undo trash refers to the replaced data; restoring it later would mix two datasets
         db.query(TransactionTrash).filter(TransactionTrash.user_id == user.id).delete(
             synchronize_session=False)
+        # photos of entries waiting in the trash go too (the backup's photos come back below)
+        db.query(EntryPhoto).filter(EntryPhoto.user_id == user.id).delete(synchronize_session=False)
         db.flush()
         # ids are global primary keys: refuse rows whose id belongs to another user
         for key, model in TABLES:

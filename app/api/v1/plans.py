@@ -85,7 +85,18 @@ def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -
         forecast_es=forecast_es(db, user_id, mk),
         pending_count=len(pending),
         pending_delta=sum(p["amt"] for p in pending),
+        **_pending_days(db, user_id, mk),
+        pending=[p for p in pending if show_hidden or not p["hidden"]],
     )
+
+
+def _pending_days(db: Session, user_id: str, mk: str) -> dict:
+    """HIS-87: Pending days (HIS-54/57) in this month and overall."""
+    from app.models.settings import AppSettings
+    days = (db.query(AppSettings.days).filter(AppSettings.user_id == user_id).scalar()) or {}
+    td = today_str()
+    pend = [d for d, v in days.items() if v == "pending" and d <= td]
+    return {"pending_days": sum(1 for d in pend if d.startswith(mk)), "pending_days_total": len(pend)}
 
 
 def _owned_plan(db: Session, user: User, mk: str) -> MonthlyPlan:

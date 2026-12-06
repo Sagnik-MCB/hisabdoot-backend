@@ -110,8 +110,51 @@ class TransactionOut(BaseModel):
     pre_plan: Optional[bool] = False
     enc_note: Optional[str] = None
     enc_photo: Optional[str] = None
+    has_photo: bool = False   # HIS-79: fetch it from GET /transactions/{id}/photo
     # HIS-38: alerts raised by this save, e.g. [{"item_id": "...", "level": "Critical"}]
     new_alerts: List[dict] = []
 
     class Config:
         from_attributes = True
+
+
+PHOTO_MAX_B64 = 420_000   # HIS-79: a 300 KB JPEG is ~400 KB base64; ciphertext adds a little
+PHOTO_MIMES = ("image/jpeg", "image/webp")
+
+
+class PhotoIn(BaseModel):
+    """Plain photo (`data`) for a visible entry, ciphertext (`enc_data`) for a hidden one."""
+    data: Optional[str] = None
+    enc_data: Optional[str] = None
+    mime: str = "image/jpeg"
+
+
+class PhotoOut(BaseModel):
+    txn_id: str
+    mime: str
+    data: Optional[str] = None
+    enc_data: Optional[str] = None
+
+
+class PreviewIn(TransactionCreate):
+    """HIS-86: an entry as it would be saved. `replace_id` previews an edit of that entry."""
+    replace_id: Optional[str] = None
+
+
+class PreviewSide(BaseModel):
+    formula_es: int
+    forecast_es: int
+
+
+class PreviewItem(BaseModel):
+    id: str
+    name: str
+    before: dict
+    after: dict
+
+
+class PreviewOut(BaseModel):
+    month_key: str
+    before: PreviewSide
+    after: PreviewSide
+    items: List[PreviewItem] = []

@@ -14,6 +14,10 @@ from app.services.calc import (
 )
 from fractions import Fraction
 
+MAX_REPORT_BYTES = 5_000_000 - 100_000   # HIS-96 (NF-07): under 5 MB, with a margin
+NOTE_MAX = 120
+TX_SLOT = "\x00TX\x00"
+
 PAL = ["#08765D","#F4B740","#E45D50","#3B6FD4","#7BD3B1","#8B5CC4","#C2417A","#6B7C86"]
 
 
@@ -51,6 +55,17 @@ def _d_full(d: str) -> str:
     return f"{d_label(d)} {d[:4]}"
 
 
+UNUSUAL_RATIO = Fraction(3, 2)     # decision 06 Dec 2026: 1.5x the previous 3 months' average
+UNUSUAL_MIN = 50_000               # ... and at least ₹500 more
+UNUSUAL_ENTRY_RATIO = 3            # one entry 3x the category's average entry
+UNUSUAL_MIN_ENTRIES = 3            # an average needs a few entries behind it
+
+
+def _year_back(d: str) -> str:
+    y, m, dd = int(d[:4]) - 1, d[5:7], int(d[8:10])
+    return f"{y}-{m}-{min(dd, days_in(f'{y}-{m}')):02d}"
+
+
 def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> ReportData:
     from datetime import date
     from app.models.account import Account
@@ -76,12 +91,31 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
     def is_hidden(t) -> bool:  # HD-05: hidden flag or linked to a hidden plan item
         return bool(t.hidden) or (t.item_id in hidden_items)
 
-    all_txns = db.query(Transaction).filter(
-        Transaction.user_id == user_id,
-        Transaction.date >= a, Transaction.date <= b
-    ).order_by(Transaction.date, Transaction.time).all()
+    # HIS-94 (RP-06): the filter applies to every figure, graph and table of the report
+    f_tag = (period.tag or "").lower()
 
-    tx = [t for t in all_txns if inc_hidden or not is_hidden(t)]
+    def keep(t) -> bool:
+        if not inc_hidden and is_hidden(t):
+            return False
+        if period.cat and t.cat != period.cat:
+            return False
+        if period.acc and t.acc != period.acc and t.to_acc != period.acc:
+            return False
+        if f_tag and not any(f_tag == (g or "").lower() for g in (t.tags or [])):
+            return False
+        return True
+
+    filter_label = " · ".join(x for x in (
+        _cat_name(period.cat) if period.cat else "",
+        _acc_name(period.acc) if period.acc else "",
+        f"#{period.tag}" if period.tag else "") if x)
+
+    def rows_between(x: str, y: str) -> List[Transaction]:
+        return [t for t in db.query(Transaction).filter(
+            Transaction.user_id == user_id, Transaction.date >= x, Transaction.date <= y
+        ).order_by(Transaction.date, Transaction.time).all() if keep(t)]
+
+    tx = rows_between(a, b)
 
     months_range = []
     mk = mk_of(a)
@@ -97,59 +131,69 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
     # nothing in the report tells that something was left out.
     omitted = False
 
-    # Group helper
-    def group_by(lst, key_fn):
-        o: Dict[str, int] = {}
-        for t in lst:
-            k = key_fn(t)
-            o[k] = o.get(k, 0) + t.amt
-        rows = sorted([ChartRow(k=k, v=[v]) for k, v in o.items()], key=lambda r: r.v[0], reverse=True)
-        return rows
-
     ex_txns = [t for t in tx if t.type == "expense"]
     in_txns = [t for t in tx if t.type == "income"]
 
-    cats = group_by(ex_txns, lambda t: _cat_name(t.cat))
-    sources = group_by(in_txns, lambda t: _cat_name(t.cat))
-    accts = group_by(ex_txns, lambda t: _acc_name(t.acc))
+    def id_rows(lst, id_fn, name_fn) -> List[ChartRow]:
+        o: Dict[Optional[str], int] = {}
+        for t in lst:
+            o[id_fn(t)] = o.get(id_fn(t), 0) + t.amt
+        return sorted([ChartRow(k=name_fn(i), v=[v], id=i, a=a, b=b) for i, v in o.items()],
+                      key=lambda r: r.v[0], reverse=True)
+
+    cats = id_rows(ex_txns, lambda t: t.cat, _cat_name)
+    sources = id_rows(in_txns, lambda t: t.cat, _cat_name)
+    accts = id_rows(ex_txns, lambda t: t.acc, _acc_name)
 
     # Income vs expense bars
     span = (date.fromisoformat(b) - date.fromisoformat(a)).days + 1
+    ive: List[ChartRow] = []
+    daily: List[ChartRow] = []
     if span <= 45:
+        by_day: Dict[str, List[int]] = {}
+        for t in tx:
+            s = by_day.setdefault(t.date, [0, 0])
+            if t.type == "income":
+                s[0] += t.amt
+            elif t.type == "expense":
+                s[1] += t.amt
         d = a
-        ive = []
-        daily = []
         while d <= b and d <= td:
-            d_in = [t for t in in_txns if t.date == d]
-            d_ex = [t for t in ex_txns if t.date == d]
+            i_, e_ = by_day.get(d, [0, 0])
             day_num = str(int(d[8:10]))
-            ive.append(ChartRow(k=day_num, v=[sum(t.amt for t in d_in), sum(t.amt for t in d_ex)]))
-            daily.append(ChartRow(k=day_num, v=[sum(t.amt for t in d_ex)]))
+            ive.append(ChartRow(k=day_num, v=[i_, e_], a=d, b=d))
+            daily.append(ChartRow(k=day_num, v=[e_], a=d, b=d))
             d = add_days(d, 1)
     else:
-        ive = []
-        daily = []
         for mk_ in months_range:
             m_in = sum(t.amt for t in in_txns if mk_of(t.date) == mk_)
             m_ex = sum(t.amt for t in ex_txns if mk_of(t.date) == mk_)
             ml = MONTHS[int(mk_[5:7]) - 1]
-            ive.append(ChartRow(k=ml, v=[m_in, m_ex]))
-            daily.append(ChartRow(k=ml, v=[m_ex]))
+            ma, mb = max(a, f"{mk_}-01"), min(b, f"{mk_}-{days_in(mk_):02d}")
+            ive.append(ChartRow(k=ml, v=[m_in, m_ex], a=ma, b=mb))
+            daily.append(ChartRow(k=ml, v=[m_ex], a=ma, b=mb))
 
-    # Monthly trend (last 7 months ending at close of period)
+    # Monthly trend (last 7 months ending at close of period): one read of the 7 months
     end_mk = mk_of(b) if mk_of(b) <= mk_of(td) else mk_of(td)
+    first_mk = add_month(end_mk, -6)
+    tr_rows = rows_between(f"{first_mk}-01", f"{end_mk}-{days_in(end_mk):02d}")
     trend = []
     for i in range(6, -1, -1):
         tmk = add_month(end_mk, -i)
-        v = sum(t.amt for t in db.query(Transaction).filter(
-            Transaction.user_id == user_id,
-            Transaction.type == "expense",
-            Transaction.date.startswith(tmk),
-        ).all() if inc_hidden or not is_hidden(t))
-        trend.append(ChartRow(k=MONTHS[int(tmk[5:7]) - 1], v=[v]))
+        v = sum(t.amt for t in tr_rows if t.type == "expense" and t.date.startswith(tmk))
+        trend.append(ChartRow(k=MONTHS[int(tmk[5:7]) - 1], v=[v], a=f"{tmk}-01",
+                              b=f"{tmk}-{days_in(tmk):02d}"))
 
-    # Budget vs actual
+    # Budget vs actual (one read of the whole months, not one query per item)
     budget: Dict[str, dict] = {}
+    if months_range:
+        m_rows = rows_between(f"{months_range[0]}-01",
+                              f"{months_range[-1]}-{days_in(months_range[-1]):02d}")
+        act_of: Dict[str, int] = {}
+        for t in m_rows:
+            if t.type == "expense" and t.item_id:
+                act_of[t.item_id] = act_of.get(t.item_id, 0) + t.amt
+    filtered = bool(period.cat or period.acc or period.tag)
     for mk_ in months_range:
         plan = get_plan(db, user_id, mk_)
         if not plan:
@@ -157,12 +201,9 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
         for it in plan.items:
             if it.removed or (it.hidden and not inc_hidden):
                 continue
-            act = sum(t.amt for t in db.query(Transaction).filter(
-                Transaction.user_id == user_id,
-                Transaction.type == "expense",
-                Transaction.item_id == it.id,
-                Transaction.date.startswith(mk_),
-            ).all() if inc_hidden or not is_hidden(t))
+            act = act_of.get(it.id, 0)
+            if filtered and not act:
+                continue   # a filtered report shows only the items the filter touches
             # a hidden item's name is encrypted: show the phone's decrypted name, never merge two
             key = ("h:" + it.id) if it.hidden else it.name
             label_ = (names.get(it.id) or "Hidden item") if it.hidden else it.name
@@ -192,13 +233,70 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
             exceeded.append({"name": nm, "date": er.date, "over": er.over,
                              "month_key": mk_, "now_over": now})
 
-    top5 = sorted(ex_txns, key=lambda t: t.amt, reverse=True)[:5]
-    top = [{"date": t.date, "cat": _cat_name(t.cat), "amt": t.amt} for t in top5]
+    def note_of(t) -> str:
+        return (notes.get(t.id) or t.note or "") if is_hidden(t) else (t.note or "")
+
+    # HIS-108: top 10 spends
+    top10 = sorted(ex_txns, key=lambda t: (-t.amt, t.date))[:10]
+    top = [{"id": t.id, "date": t.date, "cat": _cat_name(t.cat), "cat_id": t.cat, "amt": t.amt,
+            "note": note_of(t)} for t in top10]
+
+    # HIS-108: calendar (spending per day)
+    cal: Dict[str, int] = {}
+    for t in ex_txns:
+        cal[t.date] = cal.get(t.date, 0) + t.amt
+    calendar = [{"d": d, "v": v} for d, v in sorted(cal.items())]
+
+    # HIS-108: the same period one year earlier
+    pa, pb = _year_back(a), _year_back(b)
+    prev = rows_between(pa, pb)
+    p_cat: Dict[Optional[str], int] = {}
+    for t in prev:
+        if t.type == "expense":
+            p_cat[t.cat] = p_cat.get(t.cat, 0) + t.amt
+    yoy_cats = [{"k": r.k, "id": r.id, "now": r.v[0], "prev": p_cat.get(r.id, 0)} for r in cats]
+    yoy_cats += [{"k": _cat_name(i), "id": i, "now": 0, "prev": v}
+                 for i, v in sorted(p_cat.items(), key=lambda kv: -kv[1])
+                 if i not in {r.id for r in cats}]
+    yoy = {"from_date": pa, "to_date": pb,
+           "inc": sum(t.amt for t in prev if t.type == "income"),
+           "exp": sum(t.amt for t in prev if t.type == "expense"),
+           "cats": yoy_cats[:10]}
+
+    # HIS-108: unusual spending (decision 06 Dec 2026)
+    base_a = f"{add_month(mk_of(a), -3)}-{a[8:10]}" if a[8:10] <= "28" else f"{add_month(mk_of(a), -3)}-28"
+    base_b = add_days(a, -1)
+    base = [t for t in rows_between(base_a, base_b) if t.type == "expense"]
+    base_days = (date.fromisoformat(base_b) - date.fromisoformat(base_a)).days + 1
+    unusual = []
+    b_sum: Dict[Optional[str], int] = {}
+    b_cnt: Dict[Optional[str], int] = {}
+    for t in base:
+        b_sum[t.cat] = b_sum.get(t.cat, 0) + t.amt
+        b_cnt[t.cat] = b_cnt.get(t.cat, 0) + 1
+    for r in cats:
+        tot = b_sum.get(r.id, 0)
+        if not tot:
+            continue
+        expected = Fraction(tot * span, base_days)   # the 3-month average, scaled to this period
+        if r.v[0] >= UNUSUAL_RATIO * expected and r.v[0] - expected >= UNUSUAL_MIN:
+            unusual.append({"kind": "category", "k": r.k, "id": r.id, "now": r.v[0],
+                            "avg": round_half_up(expected), "a": a, "b": b})
+    for t in sorted(ex_txns, key=lambda t: -t.amt):
+        n = b_cnt.get(t.cat, 0)
+        if n < UNUSUAL_MIN_ENTRIES:
+            continue
+        avg = Fraction(b_sum[t.cat], n)
+        if t.amt >= UNUSUAL_ENTRY_RATIO * avg and t.amt - avg >= UNUSUAL_MIN:
+            unusual.append({"kind": "entry", "k": _cat_name(t.cat), "id": t.cat, "txn_id": t.id,
+                            "now": t.amt, "avg": round_half_up(avg), "a": t.date, "b": t.date})
+        if len(unusual) >= 12:
+            break
 
     # ES
     closing_mk = months_range[-1] if months_range else None
     es = None
-    if closing_mk and not omitted:
+    if closing_mk and not omitted and not filtered:
         plan = get_plan(db, user_id, closing_mk)
         if plan:
             es = approved_es(plan)
@@ -207,7 +305,7 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
         "id": t.id, "type": t.type, "amt": t.amt, "date": t.date, "time": t.time,
         "cat": _cat_name(t.cat), "acc": _acc_name(t.acc),
         "to_acc": _acc_name(t.to_acc) if t.to_acc else None,
-        "note": (notes.get(t.id) or t.note or "") if is_hidden(t) else t.note,
+        "note": note_of(t),
         "tags": t.tags or [],
     } for t in tx]
 
@@ -218,6 +316,7 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
         ive=ive, daily=daily, trend=trend,
         cats=cats, sources=sources, budget=budget_rows, accts=accts,
         exceeded=exceeded, top=top, transactions=tx_out,
+        filter_label=filter_label, calendar=calendar, yoy=yoy, unusual=unusual,
     )
 
 
@@ -376,6 +475,79 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
                 b += f'<rect class="mark" x="{mx:.1f}" y="{yi+14}" width="2.5" height="15"/>'
         return f'<svg class="ch" viewBox="0 0 320 {len(rows)*34+2}" role="img" aria-label="{esc(label)}">{b}</svg>'
 
+    def calendar_html() -> str:
+        """HIS-108: a month grid with each day's spending (periods of up to two months)."""
+        months = sorted({r["d"][:7] for r in data.calendar} | {data.from_date[:7]})
+        months = [mk for mk in months if data.from_date[:7] <= mk <= data.to_date[:7]]
+        if len(months) > 2:
+            return ""
+        by = {r["d"]: r["v"] for r in data.calendar}
+        top_v = max(by.values(), default=0)
+        out = ""
+        from datetime import date as _dt
+        for mk in months:
+            first = _dt.fromisoformat(f"{mk}-01")
+            pad = (first.weekday() + 1) % 7    # weeks start on Sunday (HIS-62)
+            cells = ['<td></td>'] * pad
+            for day in range(1, days_in(mk) + 1):
+                d = f"{mk}-{day:02d}"
+                v = by.get(d, 0)
+                lvl = 0 if not v or not top_v else min(4, 1 + v * 4 // (top_v + 1))
+                tip = "" if h or not v else f' title="{_fmt(v)}"'
+                cells.append(f'<td class="c{lvl}"{tip}>{day}</td>')
+            cells += ['<td></td>'] * (-len(cells) % 7)
+            rows = "".join("<tr>" + "".join(cells[i:i + 7]) + "</tr>" for i in range(0, len(cells), 7))
+            out += (f'<p class="muted">{m_label(mk)}</p><table class="cal"><tr>'
+                    + "".join(f"<th>{w}</th>" for w in "SMTWTFS") + f"</tr>{rows}</table>")
+        return card("Calendar", out + '<p class="muted">Darker days had more spending.</p>')
+
+    def yoy_html() -> str:
+        y = data.yoy
+        if not y or (not y["exp"] and not y["inc"]):
+            return card("Compared with last year", '<p class="muted">Nothing recorded in the same period last year.</p>')
+        if h:
+            body = "".join(f"<p>{esc(c['k'])}: {'up' if c['now'] > c['prev'] else 'down' if c['now'] < c['prev'] else 'same'}</p>"
+                           for c in y["cats"])
+        else:
+            body = ('<div class="scroll"><table><tr><th></th><th class="num">This period</th><th class="num">Last year</th></tr>'
+                    f'<tr><td>Income</td><td class="num">{_fmt(data.inc)}</td><td class="num">{_fmt(y["inc"])}</td></tr>'
+                    f'<tr><td>Expense</td><td class="num">{_fmt(data.exp)}</td><td class="num">{_fmt(y["exp"])}</td></tr>'
+                    + "".join(f'<tr><td>{esc(c["k"])}</td><td class="num">{_fmt(c["now"])}</td>'
+                              f'<td class="num">{_fmt(c["prev"])}</td></tr>' for c in y["cats"])
+                    + "</table></div>")
+        return card("Compared with last year",
+                    f'<p class="muted">{_d_full(y["from_date"])} to {_d_full(y["to_date"])}</p>' + body)
+
+    def unusual_html() -> str:
+        if not data.unusual:
+            return '<p class="muted">No unusual spending.</p>'
+        out = ""
+        for u in data.unusual:
+            if u["kind"] == "category":
+                out += (f"<p>{esc(u['k'])}: spending is well above the last 3 months"
+                        + ("" if h else f" ({_fmt(u['now'])} against about {_fmt(u['avg'])})") + ".</p>")
+            else:
+                out += (f"<p>{esc(u['k'])} on {_d_full(u['a'])}: one large entry"
+                        + ("" if h else f" of {_fmt(u['now'])} (usual about {_fmt(u['avg'])})") + ".</p>")
+        return out
+
+    def tx_rows() -> List[str]:
+        """HIS-96 (NF-07): one short row per entry, a date row when the date changes."""
+        out: List[str] = []
+        last = None
+        for t in data.transactions:
+            if t["date"] != last:
+                last = t["date"]
+                out.append(f'<tr class="d"><td colspan="2">{_d_full(t["date"])}</td></tr>')
+            note = "" if hide_notes else (t.get("note") or "")
+            if len(note) > NOTE_MAX:
+                note = note[:NOTE_MAX - 1] + "…"
+            sub = esc(t["acc"]) + (f' → {esc(t["to_acc"])}' if t.get("to_acc") else "") + (f" · {esc(note)}" if note else "")
+            amt = "" if h else (f'<td class="n i">+{_fmt(t["amt"])}</td>' if t["type"] == "income"
+                                else f'<td class="n">{_fmt(t["amt"])}</td>')
+            out.append(f'<tr><td><b>{"Transfer" if t["type"] == "transfer" else esc(t["cat"])}</b><small>{sub}</small></td>{amt}</tr>')
+        return out
+
     # Build page content
     content = [
         # 0: Summary
@@ -392,7 +564,7 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
                ch_bars([ChartRow(k=r.k, v=[r.v[0]]) for r in data.ive], ["Income"], "Income over time")),
         # 2: Expenses
         card("Category share", ch_donut(data.cats, "Category share"))
-        + card("Top items", '<div class="scroll"><table><tr><th>Date</th><th>Category</th>'
+        + card("Top spends", '<div class="scroll"><table><tr><th>Date</th><th>Category</th>'
                + ("" if h else "<th>Amount</th>") + "</tr>"
                + "".join(f'<tr><td>{d_label(t["date"])}</td><td>{esc(t["cat"])}</td>'
                          + ("" if h else f'<td>{_fmt(t["amt"])}</td>') + "</tr>"
@@ -400,7 +572,10 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
         + card("Account split", ch_h(data.accts, "Account split")),
         # 3: Trends
         card("Daily spending", ch_bars(data.daily, ["Spent"], "Daily spending"))
-        + card("Monthly trend", ch_line(data.trend, "Monthly spending trend")),
+        + card("Monthly trend", ch_line(data.trend, "Monthly spending trend"))
+        + calendar_html()
+        + yoy_html()
+        + card("Unusual spending", unusual_html()),
         # 4: Budgets & savings
         card("Estimate against actual", ch_h(data.budget, "Estimate against actual"))
         + card("Exceeded items",
@@ -414,24 +589,8 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
                 or '<p class="muted">No item exceeded its estimate.</p>'))
         + ("" if h or data.es is None else
            card("Estimated saving", f'<div class="tiles">{tile(m_label(data.es_mk or ""), _fmt(data.es))}</div>')),
-        # 5: Transactions
-        card("Transactions",
-             '<table class="log"><tr><th>Date</th><th>Details</th>'
-             + ("" if h else '<th class="num">Amount</th>') + "</tr>"
-             + "".join(
-                f'<tr><td class="nw">{d_label(t["date"])}</td>'
-                f'<td><b>{"Transfer" if t["type"]=="transfer" else esc(t["cat"])}</b>'
-                f'<small>{esc(t["acc"])}'
-                + (f' → {esc(t["to_acc"])}' if t.get("to_acc") else "")
-                + ("" if hide_notes or not t.get("note") else f' · {esc(t["note"])}')
-                + "</small></td>"
-                + ("" if h else
-                   f'<td class="num{"" if t["type"]!="income" else " in"}">'
-                   + ("+" if t["type"]=="income" else "")
-                   + _fmt(t["amt"]) + "</td>")
-                + "</tr>"
-                for t in data.transactions)
-             + "</table>" if data.transactions else '<p class="muted">No transactions.</p>'),
+        # 5: Transactions (HIS-96: compact rows, filled in below within the size limit)
+        card("Transactions", TX_SLOT if data.transactions else '<p class="muted">No transactions.</p>'),
     ]
 
     on = pages
@@ -452,7 +611,12 @@ h2{font-size:16px;margin:0 0 8px}.tiles{display:grid;grid-template-columns:1fr 1
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px}td,th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--ln)}
 .log td{vertical-align:top}.log small{display:block;color:var(--mu);font-size:12px;overflow-wrap:anywhere}
 .nw,.num{white-space:nowrap}th.num,td.num{text-align:right}td.num{font-weight:700}.num.in{color:var(--in)}.muted{color:var(--mu)}
-footer{color:var(--mu);font-size:12px;text-align:center;padding:8px}"""
+footer{color:var(--mu);font-size:12px;text-align:center;padding:8px}
+.log td{padding:4px 8px}.log tr.d td{background:var(--bg);font-weight:700;font-size:12px;color:var(--mu)}
+.log .n{text-align:right;white-space:nowrap;font-weight:700}.log .i{color:var(--in)}
+.cal{table-layout:fixed;text-align:center}.cal td,.cal th{text-align:center;padding:4px 0;border:0}
+.c1{background:#D9F2E8}.c2{background:#A8E0CA}.c3{background:#5FBF9B;color:#fff}.c4{background:#08765D;color:#fff}
+@media(prefers-color-scheme:dark){.c1{background:#1E3A32}.c2{background:#2A5A4C}}"""
     css += "".join(
         f'#p{i}:checked~nav label[for=p{i}]{{background:#086B55;color:#fff;border-color:#086B55}}'
         f'#p{i}:checked~.pg{i}{{display:block}}'
@@ -473,13 +637,32 @@ footer{color:var(--mu);font-size:12px;text-align:center;padding:8px}"""
     nav_html = "<nav>" + "".join(f'<label for="p{i}">{PAGES[i]}</label>' for i in on) + "</nav>"
     pages_html = "".join(f'<div class="pg pg{i}">{content[i]}</div>' for i in on)
 
-    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    filt = f" · Filter: {esc(data.filter_label)}" if data.filter_label else ""
+    html = (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<meta name="color-scheme" content="light dark">'
             f'<title>Hisabdoot report {esc(data.label)}</title>'
             f'<style>{css}</style></head><body>'
             f'<div class="wrap">'
-            f'<header>{shield}<div><b>Hisabdoot</b><span>Report · {esc(data.label)}</span></div></header>'
+            f'<header>{shield}<div><b>Hisabdoot</b><span>Report · {esc(data.label)}{filt}</span></div></header>'
             f'{inputs}{nav_html}{pages_html}'
             f'<footer>Know your money. Stay in control.</footer>'
             f'</div></body></html>')
+    if TX_SLOT not in html:
+        return html
+    # HIS-96 (NF-07): the file stays under the size limit. Should a year of entries not fit,
+    # the newest ones are kept and the rest are counted.
+    rows = tx_rows()
+    room = MAX_REPORT_BYTES - len(html.encode()) - 400
+    start, used = len(rows), 0
+    while start > 0 and used + len(rows[start - 1].encode()) <= room:
+        start -= 1
+        used += len(rows[start].encode())
+    kept = rows[start:]
+    if kept and not kept[0].startswith('<tr class="d">'):
+        # cut inside a day: repeat that day's date row
+        kept.insert(0, next(r for r in reversed(rows[:start]) if r.startswith('<tr class="d">')))
+    dropped = sum(1 for r in rows[:start] if not r.startswith('<tr class="d">'))
+    note = (f'<p class="muted">{dropped} earlier entries are not shown, to keep this file small.</p>'
+            if dropped else "")
+    return html.replace(TX_SLOT, note + '<table class="log">' + "".join(kept) + "</table>")

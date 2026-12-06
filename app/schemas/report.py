@@ -16,6 +16,15 @@ class ReportPeriod(BaseModel):
     # HIS-71: decrypted on the phone, only with inc_hidden; used for this response only
     names: Dict[str, str] = Field(default_factory=dict)     # plan item id -> name
     notes: Dict[str, str] = Field(default_factory=dict)     # transaction id -> note
+    # HIS-94 (RP-06): one category, account and/or tag; applies to the screen and the file
+    cat: Optional[str] = Field(None, max_length=64)
+    acc: Optional[str] = Field(None, max_length=64)
+    tag: Optional[str] = Field(None, max_length=30)
+
+    @field_validator("cat", "acc", "tag")
+    @classmethod
+    def _blank_none(cls, v: Optional[str]) -> Optional[str]:
+        return (v or "").strip() or None
 
     @field_validator("date", "from_date", "to_date")
     @classmethod
@@ -52,6 +61,10 @@ class ChartRow(BaseModel):
     v: List[int]
     c: Optional[str] = None
     m: Optional[int] = None
+    # HIS-93 (RP-05): what a tap on this part opens in Entries
+    id: Optional[str] = None      # category / account id
+    a: Optional[str] = None       # first date of the bar or point
+    b: Optional[str] = None       # last date
 
 
 class ReportData(BaseModel):
@@ -77,3 +90,9 @@ class ReportData(BaseModel):
     top: List[Any]
     # raw transactions for the table
     transactions: List[Any] = []
+    # HIS-94: e.g. "Food · Cash · #office"; empty when nothing is filtered
+    filter_label: str = ""
+    # HIS-108 (RP-07)
+    calendar: List[Any] = []      # [{d: date, v: expense}] for days with spending
+    yoy: Optional[Any] = None     # same period last year
+    unusual: List[Any] = []       # decision 06 Dec 2026
