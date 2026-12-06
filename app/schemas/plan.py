@@ -89,6 +89,9 @@ class ExceededRecordOut(BaseModel):
     after: int
     hidden: bool
     month_key: str = ""
+    # HIS-39 (decision 06 Dec 2026): the record stays when the overspend is corrected
+    now_over: int = 0             # current spending above the estimate, never below 0
+    corrected: bool = False       # now_over < over: an entry was deleted or reduced
 
     class Config:
         from_attributes = True
@@ -100,6 +103,12 @@ class AlertOut(BaseModel):
     level: str
     date: str
     read: bool
+    item_name: str = ""
+    amt: int = 0                  # HIS-38: Exceeded -> the item's pending saving change
+
+
+class AlertReadRequest(BaseModel):
+    ids: List[str] = Field(default_factory=list, max_length=500)
 
     class Config:
         from_attributes = True

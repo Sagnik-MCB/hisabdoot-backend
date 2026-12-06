@@ -10,7 +10,7 @@ from app.schemas.report import ReportPeriod, ReportData, ChartRow
 from app.services.calc import (
     mk_of, today_str, days_in, add_days, add_month,
     approved_es, get_plan, hidden_item_ids, round_half_up,
-    MONTHS, d_label, m_label,
+    MONTHS, d_label, m_label, spent,
 )
 from fractions import Fraction
 
@@ -172,11 +172,14 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
         plan = get_plan(db, user_id, mk_)
         if not plan:
             continue
+        items = {it.id: it for it in plan.items}
         for er in plan.exceeded:
             if not inc_hidden and er.hidden:
                 continue
+            it = items.get(er.item_id)
+            now = max(0, spent(db, user_id, mk_, er.item_id) - it.E) if it else er.over
             exceeded.append({"name": er.name, "date": er.date, "over": er.over,
-                             "month_key": mk_})
+                             "month_key": mk_, "now_over": now})
 
     top5 = sorted(ex_txns, key=lambda t: t.amt, reverse=True)[:5]
     top = [{"date": t.date, "cat": _cat_name(t.cat), "amt": t.amt} for t in top5]
@@ -390,7 +393,11 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
         card("Estimate against actual", ch_h(data.budget, "Estimate against actual"))
         + card("Exceeded items",
                ("".join(f"<p>{esc(r['name'])}: first exceeded {_d_full(r['date'])}"
-                        + ("" if h else f", over by {_fmt(r['over'])}") + ".</p>"
+                        + ("" if h else f", over by {_fmt(r['over'])}")
+                        + ("" if r.get("now_over", r["over"]) >= r["over"] else
+                           " (corrected, no longer over)" if not r.get("now_over") else
+                           " (corrected" + ("" if h else f", now over by {_fmt(r['now_over'])}") + ")")
+                        + ".</p>"
                         for r in data.exceeded)
                 or '<p class="muted">No item exceeded its estimate.</p>'))
         + ("" if h or data.es is None else
