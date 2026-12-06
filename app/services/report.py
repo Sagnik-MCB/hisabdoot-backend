@@ -26,7 +26,7 @@ def _range(period: ReportPeriod):
         d = period.date or today_str()
         from datetime import date
         dt = date.fromisoformat(d)
-        a = add_days(d, -dt.weekday())  # Monday-Sunday week (Indian convention)
+        a = add_days(d, -((dt.weekday() + 1) % 7))  # HIS-62 (decision 06 Dec 2026): Sunday-Saturday
         b = add_days(a, 6)
         return a, b, f"{d_label(a)} – {_d_full(b)}"
     elif period.kind == "month":
@@ -56,6 +56,10 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
     from app.models.account import Account
     from app.models.category import Category
     inc_hidden = period.inc_hidden
+    # HIS-71 (decision 06 Dec 2026): hidden names and notes are decrypted on the phone and sent
+    # with this one request; used only to build the response, never stored.
+    names = period.names if inc_hidden else {}
+    notes = period.notes if inc_hidden else {}
     a, b, label = _range(period)
     td = today_str()
 
@@ -159,12 +163,16 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
                 Transaction.item_id == it.id,
                 Transaction.date.startswith(mk_),
             ).all() if inc_hidden or not is_hidden(t))
-            if it.name not in budget:
-                budget[it.name] = {"v": 0, "m": 0}
-            budget[it.name]["v"] += act
-            budget[it.name]["m"] += it.E
+            # a hidden item's name is encrypted: show the phone's decrypted name, never merge two
+            key = ("h:" + it.id) if it.hidden else it.name
+            label_ = (names.get(it.id) or "Hidden item") if it.hidden else it.name
+            if key not in budget:
+                budget[key] = {"v": 0, "m": 0, "k": label_}
+            budget[key]["v"] += act
+            budget[key]["m"] += it.E
     budget_rows = []
-    for name, bv in budget.items():
+    for bv in budget.values():
+        name = bv["k"]
         c = "#E45D50" if bv["v"] > bv["m"] else "#F4B740" if bv["v"] * 100 >= bv["m"] * 75 else "#08765D"
         budget_rows.append(ChartRow(k=name, v=[bv["v"]], m=bv["m"], c=c))
 
@@ -180,7 +188,8 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
                 continue
             it = items.get(er.item_id)
             now = max(0, spent(db, user_id, mk_, er.item_id) - it.E) if it else er.over
-            exceeded.append({"name": er.name, "date": er.date, "over": er.over,
+            nm = (names.get(er.item_id) or er.name or "Hidden item") if er.hidden else er.name
+            exceeded.append({"name": nm, "date": er.date, "over": er.over,
                              "month_key": mk_, "now_over": now})
 
     top5 = sorted(ex_txns, key=lambda t: t.amt, reverse=True)[:5]
@@ -198,7 +207,8 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
         "id": t.id, "type": t.type, "amt": t.amt, "date": t.date, "time": t.time,
         "cat": _cat_name(t.cat), "acc": _acc_name(t.acc),
         "to_acc": _acc_name(t.to_acc) if t.to_acc else None,
-        "note": t.note, "tags": t.tags or [],
+        "note": (notes.get(t.id) or t.note or "") if is_hidden(t) else t.note,
+        "tags": t.tags or [],
     } for t in tx]
 
     return ReportData(
@@ -293,7 +303,7 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
                 hh = v / max_v * 108
                 b += (f'<rect x="{x0+j*bw:.1f}" y="{130-hh:.1f}" '
                       f'width="{max(1,bw-1):.1f}" height="{hh:.1f}" rx="2" '
-                      f'fill="{PAL_S[j % len(PAL_S)]}"><title>{esc(row.k)} {_fmt(v)}</title></rect>')
+                      f'fill="{PAL_S[j % len(PAL_S)]}"><title>{esc(row.k)}{"" if h else " " + _fmt(v)}</title></rect>')
             if i % max(1, len(rows)//8) == 0:
                 b += f'<text class="tx" x="{4+i*W+W/2:.1f}" y="145" text-anchor="middle">{esc(row.k)}</text>'
         legend = ""
@@ -340,7 +350,7 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
              f'<polyline points="{pts}" fill="none" stroke="#08765D" stroke-width="3" stroke-linejoin="round"/>')
         for i, r in enumerate(rows):
             b += (f'<circle cx="{x(i)}" cy="{y(r.v[0])}" r="3.5" fill="#08765D">'
-                  f'<title>{esc(r.k)} {_fmt(r.v[0])}</title></circle>'
+                  f'<title>{esc(r.k)}{"" if h else " " + _fmt(r.v[0])}</title></circle>'
                   f'<text class="tx" x="{x(i)}" y="134" text-anchor="middle">{esc(r.k)}</text>')
             if not h:
                 b += f'<text class="tx" x="{x(i)}" y="{y(r.v[0])-8}" text-anchor="middle">{_fmt(r.v[0])}</text>'
@@ -427,7 +437,7 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
     on = pages
     css = """:root{--bg:#F4F7F6;--card:#fff;--fg:#18232B;--mu:#5A6B75;--ln:#DCE5E2;--in:#08765D}
 @media(prefers-color-scheme:dark){:root{--bg:#10171B;--card:#182228;--fg:#EAF1EF;--mu:#9DB0B8;--ln:#2A383F;--in:#6FDCB5}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 Inter,Roboto,system-ui,sans-serif}
+*{box-sizing:border-box}body{overflow-wrap:anywhere;margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 Inter,Roboto,system-ui,sans-serif}
 .wrap{max-width:640px;margin:auto;padding:12px}header{background:#086B55;color:#fff;border-radius:16px;padding:16px;display:flex;gap:12px;align-items:center}
 header b{font-size:20px;display:block}header span{color:#B9F0D8}
 input{position:absolute;opacity:0}nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
@@ -465,6 +475,7 @@ footer{color:var(--mu);font-size:12px;text-align:center;padding:8px}"""
 
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<meta name="color-scheme" content="light dark">'
             f'<title>Hisabdoot report {esc(data.label)}</title>'
             f'<style>{css}</style></head><body>'
             f'<div class="wrap">'

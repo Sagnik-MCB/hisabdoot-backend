@@ -108,7 +108,7 @@ def test_report_html_uses_full_amounts(client):
     r = client.post(f"{API}/reports/html", headers=h, json={"kind": "month", "date": "2026-12-02"})
     assert r.status_code == 200 and "₹1,23,456.78" in r.text
     d = client.post(f"{API}/reports/data", headers=h, json={"kind": "week", "date": "2026-12-06"}).json()
-    assert d["from_date"] == "2026-11-30" and d["to_date"] == "2026-12-06"  # Monday-Sunday
+    assert d["from_date"] == "2026-12-06" and d["to_date"] == "2026-12-12"  # HIS-62: Sunday-Saturday
 
 
 def test_plan_out_fields(client):
