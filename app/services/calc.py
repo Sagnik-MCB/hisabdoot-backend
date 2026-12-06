@@ -241,6 +241,8 @@ def formula_es(db: Session, user_id: str, mk: str) -> int:
 
 # ── item statistics (HIS-12: integer paise only) ─────────────────────────────
 
+FORECAST_WEIGHT_DAYS = 18   # days until the forecast uses only the actual daily rate (was 14)
+
 def item_stats(db: Session, user_id: str, mk: str, item: PlanItem,
                today: Optional[str] = None) -> dict:
     td = today or today_str()
@@ -268,12 +270,17 @@ def item_stats(db: Session, user_id: str, mk: str, item: PlanItem,
             limit = max(0, (E - Xn) // (D - n)) if D - n > 0 else 0
             can = max(0, limit - today_spent)
             O = sum(t.amt for t in txns if t.oneoff and t.date < td)
-            w = Fraction(min(n, 14), 14)
+            # Daily rate: past days' actual rate blended with the estimate rate; the actual
+            # rate gets full weight after FORECAST_WEIGHT_DAYS days (decision 06 Dec 2026: 18).
+            w = Fraction(min(n, FORECAST_WEIGHT_DAYS), FORECAST_WEIGHT_DAYS)
             if n == 0:
                 r = Fraction(E, D)
             else:
                 r = w * Fraction(Xn - O, n) + (1 - w) * Fraction(E, D)
-            F = round_half_up(max(Fraction(X), Xn + r * (D - n)))
+            # Decision 06 Dec 2026: every entry moves the forecast at once. Forecast = everything
+            # spent so far (today included) + the daily rate for the days after today.
+            days_after = D - n - (1 if mk == mk_of(td) else 0)
+            F = round_half_up(X + r * max(0, days_after))
         else:  # fixed | occasional
             F = max(E, X)
             can = max(0, remaining)
@@ -317,7 +324,9 @@ def forecast_es(db: Session, user_id: str, mk: str, today: Optional[str] = None)
         if it.removed or it.done or it.hidden:
             continue
         s = item_stats(db, user_id, mk, it, today)
-        v -= max(0, s["F"] - max(it.E, s["X"]))
+        # Decision 06 Dec 2026: both ways. An item heading below its estimate raises the
+        # forecast saving, one heading above lowers it (spending above E is already counted).
+        v += max(it.E, s["X"]) - s["F"]
     return int(v)
 
 
