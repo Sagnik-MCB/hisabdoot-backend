@@ -110,6 +110,8 @@ class TransactionOut(BaseModel):
     pre_plan: Optional[bool] = False
     enc_note: Optional[str] = None
     enc_photo: Optional[str] = None
+    # HIS-38: alerts raised by this save, e.g. [{"item_id": "...", "level": "Critical"}]
+    new_alerts: List[dict] = []
 
     class Config:
         from_attributes = True

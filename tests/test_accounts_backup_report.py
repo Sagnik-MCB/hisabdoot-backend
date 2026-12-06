@@ -126,3 +126,22 @@ def test_plan_out_fields(client):
     assert it["can"] == 0 and it["today_left"] < 0 and it["today_left"] == it["limit"] - 5000
     assert it["status"] == "Exceeded"
     assert len(p["id"]) == 32
+
+
+def test_at12_restore_returns_data_and_settings(client):
+    """AT-12 (HIS-42): a backup restored after reinstalling brings back data and settings."""
+    t = register(client)
+    unlock = onboard(client, t)
+    h, hu = auth(t), auth(t, unlock)
+    _seed_some(client, h)
+    client.patch(f"{API}/settings/last-choice", headers=h, json={"acc": "x1", "item:cat": "unplanned"})
+    dump = client.post(f"{API}/backup/export", headers=hu).json()
+    snapshot = {k: client.get(f"{API}/{k}", headers=h).json() for k in ("accounts", "categories", "transactions", "contacts")}
+    settings = client.get(f"{API}/settings", headers=h).json()
+    # the phone is lost: things change on the server meanwhile, then the backup is restored
+    client.patch(f"{API}/settings/last-choice", headers=h, json={"acc": "other"})
+    client.post(f"{API}/contacts", headers=h, json={"name": "New", "phone": "2"})
+    assert client.post(f"{API}/backup/import", headers=hu, json=dump).status_code == 200
+    for k, v in snapshot.items():
+        assert client.get(f"{API}/{k}", headers=h).json() == v, k
+    assert client.get(f"{API}/settings", headers=h).json()["last_choice"] == settings["last_choice"]

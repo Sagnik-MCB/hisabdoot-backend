@@ -161,8 +161,9 @@ def create_transaction(body: TransactionCreate, db: Session = Depends(get_db),
     prev = formula_es(db, user.id, mk)
     t = Transaction(id=new_id(), user_id=user.id, **data)
     db.add(t); db.commit(); db.refresh(t)
-    run_checks(db, user.id, mk, prev)
+    fresh = run_checks(db, user.id, mk, prev)
     db.refresh(t)
+    t.new_alerts = fresh   # HIS-38: shown once as a toast
     return t
 
 
@@ -205,10 +206,11 @@ def update_transaction(txn_id: str, body: TransactionUpdate, db: Session = Depen
         setattr(t, k, v)
     db.commit(); db.refresh(t)
     new_mk = mk_of(t.date)
-    run_checks(db, user.id, new_mk, prev)
+    fresh = run_checks(db, user.id, new_mk, prev)
     if old_mk != new_mk:
         run_checks(db, user.id, old_mk)
     db.refresh(t)
+    t.new_alerts = fresh
     return t
 
 
@@ -262,6 +264,7 @@ def restore_transaction(txn_id: str, db: Session = Depends(get_db),
     db.add(t)
     db.delete(tr)
     db.commit(); db.refresh(t)
-    run_checks(db, user.id, mk, prev)
+    fresh = run_checks(db, user.id, mk, prev)
     db.refresh(t)
+    t.new_alerts = fresh   # HIS-38: shown once as a toast
     return t

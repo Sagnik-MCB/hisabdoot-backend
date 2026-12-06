@@ -393,6 +393,10 @@ def approve(db: Session, user_id: str, keys: List[str], mk: str,
         )
         db.add(change)
     db.commit()
+    if plan.closed_date:   # HIS-41: approving a closed month's change updates its record
+        db.refresh(plan)
+        plan.closed_end_es = approved_es(plan)
+        db.commit()
 
 
 # ── alerts ────────────────────────────────────────────────────────────────────
@@ -402,8 +406,11 @@ def run_checks(db: Session, user_id: str, mk: str, prev_es: Optional[int] = None
     from app.models.plan import Alert, ExceededRecord
     td = today or today_str()
     plan = get_plan(db, user_id, mk)
-    if not plan or plan.closed_date:
+    if not plan:
         return []
+    # HIS-41: a backdated entry into a closed month updates that month's record and its
+    # exceeded records, but raises no alerts.
+    closed = bool(plan.closed_date)
     fresh = []
     # Build set of already-alerted keys
     alerted: Dict[str, int] = {}
@@ -415,7 +422,7 @@ def run_checks(db: Session, user_id: str, mk: str, prev_es: Optional[int] = None
         if it.removed:
             continue
         s = item_stats(db, user_id, mk, it, td)
-        for level in ("Overspend Risk", "Watch", "Critical", "Exceeded"):
+        for level in (() if closed else ("Overspend Risk", "Watch", "Critical", "Exceeded")):
             if s["status"] == level or (level == "Exceeded" and s["X"] > it.E):
                 k = f"{it.id}:{level}"
                 if k not in alerted:
@@ -445,5 +452,7 @@ def run_checks(db: Session, user_id: str, mk: str, prev_es: Optional[int] = None
                 existing.over = s["X"] - it.E
                 existing.after = now_es
 
+    if closed:
+        plan.closed_actual = sum(spent(db, user_id, mk, it.id) for it in plan.items)
     db.commit()
     return fresh

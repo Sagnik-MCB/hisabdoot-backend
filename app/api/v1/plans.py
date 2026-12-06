@@ -11,7 +11,7 @@ from app.core.security import new_id
 from app.models.plan import MonthlyPlan, PlanItem
 from app.models.transaction import Transaction
 from app.models.user import User
-from app.schemas.plan import (AlertOut, ApproveRequest, ExceededRecordOut, MonthlyPlanCreate,
+from app.schemas.plan import (AlertOut, AlertReadRequest, ApproveRequest, ExceededRecordOut, MonthlyPlanCreate,
                               MonthlyPlanOut, PlanChangeOut, PlanItemCreate, PlanItemOut,
                               PlanItemUpdate)
 from app.services.calc import (approve, approved_es, forecast_es, formula_es, get_plan,
@@ -51,7 +51,13 @@ def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -
     mk = plan.month_key
     vis = lambda hidden: show_hidden or not hidden  # noqa: E731
     hidden_ids = {it.id for it in plan.items if it.hidden}
+    items = {it.id: it for it in plan.items}
     pending = pending_list(db, user_id, mk)
+    pend_amt = {p["key"]: p["amt"] for p in pending}
+
+    def now_over(item_id: str) -> int:
+        it = items.get(item_id)
+        return max(0, spent(db, user_id, mk, item_id) - it.E) if it else 0
     return MonthlyPlanOut(
         id=plan.id, month_key=mk, M=plan.M, M0=plan.M0, saved_at=plan.saved_at,
         closed_date=plan.closed_date,
@@ -63,11 +69,14 @@ def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -
                                item_name=c.item_name or "", hidden=bool(c.hidden),
                                date=c.date, approved_at=c.approved_at, after=c.after)
                  for c in plan.changes if vis(c.hidden)],
-        alerts=[AlertOut(id=a.id, item_id=a.item_id, level=a.level, date=a.date, read=bool(a.read))
+        alerts=[AlertOut(id=a.id, item_id=a.item_id, level=a.level, date=a.date, read=bool(a.read),
+                         item_name=items[a.item_id].name if a.item_id in items else "",
+                         amt=pend_amt.get(f"i:{a.item_id}", 0) if a.level == "Exceeded" else 0)
                 for a in plan.alerts if vis(a.item_id in hidden_ids)],
         exceeded=[ExceededRecordOut(id=e.id, item_id=e.item_id, name=e.name, date=e.date,
                                     over=e.over, before=e.before, after=e.after,
-                                    hidden=bool(e.hidden), month_key=mk)
+                                    hidden=bool(e.hidden), month_key=mk,
+                                    now_over=(n := now_over(e.item_id)), corrected=n < e.over)
                   for e in plan.exceeded if vis(e.hidden)],
         start_es=start_es(plan),
         approved_es=approved_es(plan),
@@ -257,6 +266,22 @@ def approve_changes(mk: str, body: ApproveRequest, db: Session = Depends(get_db)
     return {"approved_es": approved_es(plan), "skipped": skipped}
 
 
+@router.post("/{mk}/alerts/read")
+def mark_alerts_read(mk: str, body: AlertReadRequest, db: Session = Depends(get_db),
+                     user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
+    """HIS-38: alerts shown to the user are marked read. Ids from other plans are ignored."""
+    plan = _owned_plan(db, user, mk)
+    hidden_ids = {it.id for it in plan.items if it.hidden}
+    want = set(body.ids)
+    n = 0
+    for a in plan.alerts:
+        if a.id in want and not a.read and (unlocked or a.item_id not in hidden_ids):
+            a.read = True
+            n += 1
+    db.commit()
+    return {"read": n}
+
+
 # ── close month ───────────────────────────────────────────────────────────────
 
 @router.post("/{mk}/close", response_model=MonthlyPlanOut)
@@ -265,6 +290,8 @@ def close_month(mk: str, db: Session = Depends(get_db), user: User = Depends(get
     if plan.closed_date:
         raise ApiError(409, "month_closed")
     td = today_str()
+    if mk >= mk_of(td):   # HIS-41 (decision 06 Dec 2026): only after the month has ended
+        raise ApiError(409, "month_not_ended", month=mk)
     # Decision 05 Dec 2026: the app never completes items or approves changes on its own.
     open_items = [it for it in plan.items if not it.removed and not it.done]
     if open_items:
