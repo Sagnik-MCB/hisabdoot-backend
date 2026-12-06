@@ -17,7 +17,7 @@ def _setup_user_a(client):
     txn = client.post(f"{API}/transactions", headers=h, json={
         "type": "expense", "amt": 1000, "date": "2026-12-02", "acc": acc["id"],
         "cat": cat["id"], "item_id": item["id"]}).json()
-    contact = client.post(f"{API}/contacts", headers=h, json={"name": "Maa", "phone": "1"}).json()
+    contact = client.post(f"{API}/contacts", headers=h, json={"name": "Maa", "phone": "9876543210"}).json()
     return a, acc, cat, plan, item, txn, contact
 
 

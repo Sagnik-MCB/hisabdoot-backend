@@ -241,6 +241,37 @@ def formula_es(db: Session, user_id: str, mk: str) -> int:
 
 # ── item statistics (HIS-12: integer paise only) ─────────────────────────────
 
+# Month-end forecast for daily items (decisions 06 Dec 2026). Spending is front-loaded: the
+# first FRONT_DAYS days of a month carry FRONT_SHARE of a daily item's spending, the rest of
+# the month the remainder. The forecast compares the actual pace with this profile.
+FRONT_DAYS = 18
+FRONT_SHARE = Fraction(65, 100)
+PACE_DAYS = 7   # the actual pace gets full weight after this many days (before: blended with plan)
+
+
+def profile_share(t: int, D: int) -> Fraction:
+    """Expected share of a daily item's monthly spending in the first t days of a D-day month."""
+    t = max(0, min(t, D))
+    if t <= FRONT_DAYS:
+        return FRONT_SHARE * t / FRONT_DAYS
+    return FRONT_SHARE + (1 - FRONT_SHARE) * (t - FRONT_DAYS) / (D - FRONT_DAYS)
+
+
+def daily_forecast(E: int, D: int, n: int, X: int, Xn: int, O: int, current: bool) -> int:
+    """F for an open daily item: everything spent so far (today included, so every entry moves it)
+    + the planned spending after today, scaled by the pace so far (actual vs the profile)."""
+    if E <= 0:
+        return X
+    if n == 0:
+        pace = Fraction(1)
+    else:
+        expected = E * profile_share(n, D)
+        actual = Fraction(Xn - O) / expected
+        w = Fraction(min(n, PACE_DAYS), PACE_DAYS)
+        pace = w * actual + (1 - w)
+    after = 1 - profile_share(n + (1 if current else 0), D)
+    return round_half_up(X + E * after * max(Fraction(0), pace))
+
 def item_stats(db: Session, user_id: str, mk: str, item: PlanItem,
                today: Optional[str] = None) -> dict:
     td = today or today_str()
@@ -268,12 +299,7 @@ def item_stats(db: Session, user_id: str, mk: str, item: PlanItem,
             limit = max(0, (E - Xn) // (D - n)) if D - n > 0 else 0
             can = max(0, limit - today_spent)
             O = sum(t.amt for t in txns if t.oneoff and t.date < td)
-            w = Fraction(min(n, 14), 14)
-            if n == 0:
-                r = Fraction(E, D)
-            else:
-                r = w * Fraction(Xn - O, n) + (1 - w) * Fraction(E, D)
-            F = round_half_up(max(Fraction(X), Xn + r * (D - n)))
+            F = daily_forecast(E, D, n, X, Xn, O, mk == mk_of(td))
         else:  # fixed | occasional
             F = max(E, X)
             can = max(0, remaining)
@@ -317,7 +343,9 @@ def forecast_es(db: Session, user_id: str, mk: str, today: Optional[str] = None)
         if it.removed or it.done or it.hidden:
             continue
         s = item_stats(db, user_id, mk, it, today)
-        v -= max(0, s["F"] - max(it.E, s["X"]))
+        # Decision 06 Dec 2026: both ways. An item heading below its estimate raises the
+        # forecast saving, one heading above lowers it (spending above E is already counted).
+        v += max(it.E, s["X"]) - s["F"]
     return int(v)
 
 

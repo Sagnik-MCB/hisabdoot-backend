@@ -32,7 +32,7 @@ def _seed_some(client, h):
     make_plan(client, h, "2026-12", [{"name": "Food", "E": 50000}], M=100000)
     client.post(f"{API}/transactions", headers=h, json={
         "type": "expense", "amt": 1234, "date": "2026-12-02", "acc": acc, "note": "keep me"})
-    client.post(f"{API}/contacts", headers=h, json={"name": "Maa", "phone": "1"})
+    client.post(f"{API}/contacts", headers=h, json={"name": "Maa", "phone": "9876543210"})
 
 
 def test_backup_roundtrip_and_invalid_import_keeps_data(client):
@@ -140,7 +140,7 @@ def test_at12_restore_returns_data_and_settings(client):
     settings = client.get(f"{API}/settings", headers=h).json()
     # the phone is lost: things change on the server meanwhile, then the backup is restored
     client.patch(f"{API}/settings/last-choice", headers=h, json={"acc": "other"})
-    client.post(f"{API}/contacts", headers=h, json={"name": "New", "phone": "2"})
+    client.post(f"{API}/contacts", headers=h, json={"name": "New", "phone": "9876543211"})
     assert client.post(f"{API}/backup/import", headers=hu, json=dump).status_code == 200
     for k, v in snapshot.items():
         assert client.get(f"{API}/{k}", headers=h).json() == v, k

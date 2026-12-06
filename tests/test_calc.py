@@ -63,8 +63,10 @@ def test_at02_food_limit_forecast_status(db, uid):
     _assert_ints(s)
     assert s["limit"] == 27000                  # ₹270
     assert s["can"] == 27000
-    assert s["F"] == 1045714                    # ≈ ₹10,457.14
-    assert round(s["F"] / 100) == 10457
+    # decision 06 Dec 2026: front-loaded month (65% in the first 18 days). By day 10 the plan
+    # expects ₹3,250; ₹3,600 is a pace of 1.108, so the ₹5,425 planned after today becomes ₹6,009.23
+    assert s["F"] == 960923                     # ≈ ₹9,609.23
+    assert round(s["F"] / 100) == 9609
     # 40% used but forecast above estimate -> separate "Overspend Risk" status (client decision, 04 Dec 2026)
     assert s["status"] == "Overspend Risk" and s["forecast_over"] is True
     assert type(calc.forecast_es(db, uid, MK, today=f"{MK}-11")) is int
