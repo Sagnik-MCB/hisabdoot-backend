@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends
 
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, reveal_hidden
 
 from .accounts import router as accounts_router
 from .auth import router as auth_router
@@ -16,7 +16,7 @@ from .transactions import router as transactions_router
 api_router = APIRouter()
 api_router.include_router(auth_router)  # public
 
-_protected = [Depends(get_current_user)]
+_protected = [Depends(get_current_user), Depends(reveal_hidden)]
 for r in (accounts_router, categories_router, transactions_router, plans_router,
           recurring_router, contacts_router, settings_router, reports_router, backup_router):
     api_router.include_router(r, dependencies=_protected)
