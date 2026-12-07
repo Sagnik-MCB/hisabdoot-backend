@@ -10,7 +10,7 @@ from app.schemas.report import ReportPeriod, ReportData, ChartRow
 from app.services.calc import (
     mk_of, today_str, days_in, add_days, add_month,
     approved_es, get_plan, hidden_item_ids, round_half_up,
-    MONTHS, d_label, m_label, spent,
+    MONTHS, d_label, m_label, spent, account_balance, total_balance,
 )
 from fractions import Fraction
 
@@ -301,6 +301,16 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
         if plan:
             es = approved_es(plan)
 
+    mih = None
+    if not omitted and not period.cat and not f_tag:
+        start_plan = get_plan(db, user_id, mk_of(a)) if a.endswith("-01") and not period.acc else None
+        if start_plan:
+            mih = start_plan.M
+        elif period.acc:
+            mih = account_balance(db, user_id, period.acc, upto=add_days(a, -1))
+        else:
+            mih = total_balance(db, user_id, upto=add_days(a, -1))
+
     tx_out = [{
         "id": t.id, "type": t.type, "amt": t.amt, "date": t.date, "time": t.time,
         "cat": _cat_name(t.cat), "acc": _acc_name(t.acc),
@@ -316,7 +326,7 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
         ive=ive, daily=daily, trend=trend,
         cats=cats, sources=sources, budget=budget_rows, accts=accts,
         exceeded=exceeded, top=top, transactions=tx_out,
-        filter_label=filter_label, calendar=calendar, yoy=yoy, unusual=unusual,
+        filter_label=filter_label, calendar=calendar, yoy=yoy, unusual=unusual, mih=mih,
     )
 
 

@@ -16,6 +16,7 @@ from app.core.scope import get_owned, q
 from app.core.security import new_id
 from app.models.category import Category, Subcategory
 from app.models.recurring import RecurringEntry
+from app.services.recurring_cleanup import drop_recurring
 from app.models.transaction import Transaction
 from app.models.user import User
 from app.schemas.category import (CategoryCreate, CategoryOut, CategoryUpdate,
@@ -45,10 +46,8 @@ class Usage:
             if sub:
                 self.sub_all[sub] += 1
                 self.sub_vis[sub] += vis
-        for cat, hidden in q(db, RecurringEntry, user).with_entities(
-                RecurringEntry.cat, RecurringEntry.hidden).all():
-            self.cat_all[cat] += 1
-            self.cat_vis[cat] += not hidden
+        # Recurring entries were removed from the app (phone testing 07 Dec 2026): old ones
+        # no longer keep a category in use; they are dropped with the category.
 
 
 def _sub_out(s: Subcategory, u: Usage) -> SubcategoryOut:
@@ -127,6 +126,7 @@ def delete_category(cat_id: str, db: Session = Depends(get_db),
     u = Usage(db, user)
     if u.cat_all[c.id]:
         raise ApiError(409, "category_in_use", entries=u.cat_vis[c.id])
+    drop_recurring(db, user, RecurringEntry.cat == c.id)
     db.delete(c); db.commit()
 
 

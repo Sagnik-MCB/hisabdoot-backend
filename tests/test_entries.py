@@ -182,14 +182,14 @@ def test_category_crud_and_delete_rules(client):
     assert row["in_use"] is True and row["txn_count"] == 0   # HD-04: hidden entry not counted
     d = client.delete(f"{API}/categories/{tea['id']}", headers=h)
     assert d.status_code == 409 and d.json() == {"detail": "category_in_use", "entries": 0}
-    # recurring entry also blocks
+    # recurring entries were removed from the app (07 Dec 2026): an old one no longer blocks,
+    # it goes with the category
     client.delete(f"{API}/transactions/{tx['id']}", headers=auth(t, unlock))
     rec = client.post(f"{API}/recurring", headers=h, json={
         "type": "expense", "name": "x", "amt": 100, "freq": "monthly", "start": today_str(),
         "cat": tea["id"], "acc": accs["Cash"]}).json()
-    assert client.delete(f"{API}/categories/{tea['id']}", headers=h).status_code == 409
-    client.delete(f"{API}/recurring/{rec['id']}", headers=h)
     assert client.delete(f"{API}/categories/{tea['id']}", headers=h).status_code == 204
+    assert all(r["id"] != rec["id"] for r in client.get(f"{API}/recurring", headers=h).json())
 
 
 # ── HIS-26: delete + undo (AT-05) ────────────────────────────────────────────

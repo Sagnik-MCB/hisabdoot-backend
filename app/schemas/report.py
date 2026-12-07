@@ -96,3 +96,7 @@ class ReportData(BaseModel):
     calendar: List[Any] = []      # [{d: date, v: expense}] for days with spending
     yoy: Optional[Any] = None     # same period last year
     unusual: List[Any] = []       # decision 06 Dec 2026
+    # Money in hand when the period starts (phone testing 07 Dec 2026): the month's plan figure
+    # when the period starts on the 1st of a planned month, otherwise the accounts' balance the
+    # day before. None while a category or tag filter is on (it is not per category).
+    mih: Optional[int] = None
