@@ -1,6 +1,6 @@
 from typing import Optional
 
-from fastapi import Depends, Header
+from fastapi import Depends, Header, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
@@ -80,3 +80,15 @@ def require_unlocked(unlocked: bool = Depends(unlock_state)) -> None:
 def ensure_unlocked(unlocked: bool) -> None:
     if not unlocked:
         raise ApiError(403, "unlock_required")
+
+
+def reveal_hidden(request: Request, x_unlock: Optional[str] = Header(None, alias="X-Unlock"),
+                  user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> None:
+    """Decision 07 Dec 2026: while hidden data is shown (the app sends X-Unlock only then),
+    reads work every figure out as if nothing was ever hidden. Writes never do, so saved
+    records (alerts, approved changes, closed months) stay as they are."""
+    from app.services.calc import REVEAL_KEY
+    if request.method != "GET" and not request.url.path.endswith("/transactions/preview"):
+        return
+    if unlock_state(x_unlock, user):
+        db.info[REVEAL_KEY] = True

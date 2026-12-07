@@ -9,7 +9,7 @@ from app.models.plan import MonthlyPlan
 from app.schemas.report import ReportPeriod, ReportData, ChartRow
 from app.services.calc import (
     mk_of, today_str, days_in, add_days, add_month,
-    approved_es, get_plan, hidden_item_ids, round_half_up,
+    REVEAL_KEY, approved_es, get_plan, hidden_item_ids, round_half_up,
     MONTHS, d_label, m_label, spent,
 )
 from fractions import Fraction
@@ -71,6 +71,8 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
     from app.models.account import Account
     from app.models.category import Category
     inc_hidden = period.inc_hidden
+    if inc_hidden:   # decision 07 Dec 2026: figures as if nothing was ever hidden
+        db.info[REVEAL_KEY] = True
     # HIS-71 (decision 06 Dec 2026): hidden names and notes are decrypted on the phone and sent
     # with this one request; used only to build the response, never stored.
     names = period.names if inc_hidden else {}
