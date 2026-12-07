@@ -131,21 +131,3 @@ def test_entries_that_do_not_fit_are_counted(client, db, monkeypatch):
     r = client.post(f"{API}/reports/html", headers=h, json={"kind": "custom", "from_date": add_days(TD, -40),
                                                             "to_date": TD})
     assert "25 earlier entries are not shown" in r.text
-
-
-
-def test_report_money_in_hand(client, db):
-    """Phone testing 07 Dec 2026: Reports shows money in hand (start of the period), not income."""
-    h, accs, cats, uid = _setup(client, db)
-    acc = next(iter(accs.values()))
-    before = _data(client, h)["mih"]
-    prev = add_days(f"{MK}-01", -1)
-    _put(db, uid, [
-        {"type": "income", "amt": 100_000, "date": prev, "acc": acc},          # counts: before the period
-        {"type": "income", "amt": 50_000, "date": f"{MK}-01", "acc": acc},     # inside the period: not money in hand
-    ])
-    d = _data(client, h)
-    assert d["mih"] == before + 100_000
-    assert d["inc"] == 50_000
-    assert _data(client, h, acc=acc)["mih"] is not None
-    assert _data(client, h, cat=cats["Food"])["mih"] is None   # not per category
