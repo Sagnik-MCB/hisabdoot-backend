@@ -330,7 +330,8 @@ def update_plan(mk: str, body: dict, db: Session = Depends(get_db),
     if "M" in body:
         if type(body["M"]) is not int or body["M"] < 0:
             raise ApiError(422, "invalid_money")
-        _check_money(db, user, mk, body["M"])
+        # Decision 07 Dec 2026: money in hand can be edited to any amount on the Plan screen;
+        # only a new plan must match the accounts (decision 05 Dec 2026)
         if plan.M0 is None:
             plan.M0 = plan.M
         plan.M = body["M"]   # the difference from M0 waits as a pending change (HIS-35)
