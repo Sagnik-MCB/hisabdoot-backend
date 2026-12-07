@@ -10,6 +10,7 @@ from app.core.scope import get_owned, q
 from app.core.security import new_id
 from app.models.account import Account
 from app.models.recurring import RecurringEntry
+from app.services.recurring_cleanup import drop_recurring
 from app.models.transaction import Transaction
 from app.models.user import User
 from app.schemas.account import AccountCreate, AccountOut, AccountUpdate
@@ -54,8 +55,9 @@ def update_account(acc_id: str, body: AccountUpdate, db: Session = Depends(get_d
 def delete_account(acc_id: str, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     acc = get_owned(db, Account, acc_id, user)
-    used = (q(db, Transaction, user).filter((Transaction.acc == acc_id) | (Transaction.to_acc == acc_id)).count()
-            + q(db, RecurringEntry, user).filter(RecurringEntry.acc == acc_id).count())
+    used = q(db, Transaction, user).filter((Transaction.acc == acc_id) | (Transaction.to_acc == acc_id)).count()
     if used:
         raise ApiError(409, "account_in_use", count=used)
+    # Recurring entries were removed from the app (07 Dec 2026): old ones go with the account
+    drop_recurring(db, user, RecurringEntry.acc == acc_id)
     db.delete(acc); db.commit()
