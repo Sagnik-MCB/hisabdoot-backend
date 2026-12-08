@@ -278,13 +278,6 @@ def hidden_keys(db: Optional[Session], plan: MonthlyPlan) -> set:
 
 def approved_es(plan: MonthlyPlan, db: Session = None) -> int:
     db = db or object_session(plan)
-    if revealing(db):
-        # Decision 07/08 Dec 2026: shown hidden data counts as if it had always been there and
-        # approved, so it never creates changes to approve. The saving is the full formula
-        # less only the real (unrevealed) pending changes.
-        with unrevealed(db):
-            pend = sum(p["amt"] for p in pending_list(db, plan.user_id, plan.month_key))
-        return formula_es(db, plan.user_id, plan.month_key) - pend
     hk = hidden_keys(db, plan)
     return start_es(plan, db) + sum(c.amt for c in plan.changes if c.key not in hk)
 
