@@ -2,6 +2,7 @@
 Calculation engine — mirrors the prototype's JavaScript engine exactly.
 All amounts are in paise (integer). Dates are ISO strings "YYYY-MM-DD".
 """
+from contextlib import contextmanager
 from typing import List, Dict, Optional, Tuple
 from datetime import date, datetime, timedelta, timezone
 import calendar
@@ -74,6 +75,17 @@ def revealing(db: Optional[Session]) -> bool:
     figure is worked out as if nothing had ever been hidden. Set per request by
     app.core.deps.reveal_hidden (reads only) or by a report with hidden entries included."""
     return bool(db is not None and db.info.get(REVEAL_KEY))
+
+
+@contextmanager
+def unrevealed(db: Session):
+    """Work something out as if hidden data were not shown (the saved, approvable view)."""
+    old = db.info.get(REVEAL_KEY)
+    db.info[REVEAL_KEY] = False
+    try:
+        yield
+    finally:
+        db.info[REVEAL_KEY] = old
 
 
 def hid(db: Optional[Session], flag) -> bool:
@@ -266,6 +278,13 @@ def hidden_keys(db: Optional[Session], plan: MonthlyPlan) -> set:
 
 def approved_es(plan: MonthlyPlan, db: Session = None) -> int:
     db = db or object_session(plan)
+    if revealing(db):
+        # Decision 07/08 Dec 2026: shown hidden data counts as if it had always been there and
+        # approved, so it never creates changes to approve. The saving is the full formula
+        # less only the real (unrevealed) pending changes.
+        with unrevealed(db):
+            pend = sum(p["amt"] for p in pending_list(db, plan.user_id, plan.month_key))
+        return formula_es(db, plan.user_id, plan.month_key) - pend
     hk = hidden_keys(db, plan)
     return start_es(plan, db) + sum(c.amt for c in plan.changes if c.key not in hk)
 
@@ -415,6 +434,11 @@ def forecast_es(db: Session, user_id: str, mk: str, today: Optional[str] = None)
 # ── pending changes list ──────────────────────────────────────────────────────
 
 def pending_list(db: Session, user_id: str, mk: str, today: Optional[str] = None) -> List[dict]:
+    if revealing(db):
+        # Shown hidden data never asks for approval (decision 08 Dec 2026): the same list as
+        # when it is hidden.
+        with unrevealed(db):
+            return pending_list(db, user_id, mk, today)
     plan = get_plan(db, user_id, mk)
     if not plan:
         return []
