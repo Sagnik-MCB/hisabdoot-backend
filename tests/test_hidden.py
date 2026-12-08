@@ -46,13 +46,14 @@ def test_hiding_an_item_is_as_if_never_set(client):
     assert pl["approved_es"] == pl["formula_es"] == 91000      # estimate as if never set
     assert pl["pending_count"] == 0 and pl["pending_delta"] == 0
     assert [i["name"] for i in pl["items"]] == ["Food"]
-    # decision 07 Dec 2026: while shown, figures are as if it was never hidden
-    shown = client.get(f"{API}/plans/{mk}/pending?inc_hidden=true", headers=hu).json()
-    assert [(c["key"], c["amt"]) for c in shown] == [(f"i:{gift['id']}", -2000)]
+    # decisions 07/08 Dec 2026: while shown, figures count it, but it asks for no approval
+    assert client.get(f"{API}/plans/{mk}/pending?inc_hidden=true", headers=hu).json() == []
     assert _bal(client, h, cash) == before                       # its entry left the balance too
     assert client.get(f"{API}/plans/{mk}/money-in-hand", headers=h).status_code == 200
     unlocked = client.get(f"{API}/plans/{mk}?inc_hidden=true", headers=hu).json()
-    assert unlocked["approved_es"] == 86000 and len(unlocked["items"]) == 2  # shown: as if never hidden
+    assert len(unlocked["items"]) == 2 and unlocked["pending_count"] == 0
+    # shown: its estimate and the ₹20 over it count, as if never hidden and already approved
+    assert unlocked["approved_es"] == unlocked["formula_es"] == 84000
     assert _bal(client, hu, cash) == before - 7000                 # its entry is in the balance
     assert pl["alerts"] == [] and pl["exceeded"] == []          # nothing about it while locked
 
