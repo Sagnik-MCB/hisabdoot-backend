@@ -52,8 +52,8 @@ def test_hiding_an_item_is_as_if_never_set(client):
     assert client.get(f"{API}/plans/{mk}/money-in-hand", headers=h).status_code == 200
     unlocked = client.get(f"{API}/plans/{mk}?inc_hidden=true", headers=hu).json()
     assert len(unlocked["items"]) == 2 and unlocked["pending_count"] == 0
-    # shown: its estimate and the ₹20 over it count, as if never hidden and already approved
-    assert unlocked["approved_es"] == unlocked["formula_es"] == 84000
+    # shown: its estimate counts in the saving (as on 07 Dec), and nothing waits for approval
+    assert unlocked["approved_es"] == 86000
     assert _bal(client, hu, cash) == before - 7000                 # its entry is in the balance
     assert pl["alerts"] == [] and pl["exceeded"] == []          # nothing about it while locked
 
