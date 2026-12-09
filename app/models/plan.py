@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, Boolean, ForeignKey, JSON, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Column, String, Integer, Boolean, ForeignKey, JSON, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 from app.models.user import user_fk
@@ -11,14 +11,14 @@ class MonthlyPlan(Base):
     id = Column(String, primary_key=True)
     user_id = user_fk()
     month_key = Column(String, nullable=False)  # "YYYY-MM", unique per user
-    M = Column(Integer, nullable=False)   # money in hand, paise (current, may be corrected)
-    M0 = Column(Integer, nullable=True)   # money in hand when the plan was saved (HIS-30)
+    M = Column(BigInteger, nullable=False)   # money in hand, paise (current, may be corrected)
+    M0 = Column(BigInteger, nullable=True)   # money in hand when the plan was saved (HIS-30)
     saved_at = Column(String, nullable=False)  # ISO date string
     closed_date = Column(String, nullable=True)
-    closed_start_es = Column(Integer, nullable=True)
-    closed_end_es = Column(Integer, nullable=True)
-    closed_estimates = Column(Integer, nullable=True)
-    closed_actual = Column(Integer, nullable=True)
+    closed_start_es = Column(BigInteger, nullable=True)
+    closed_end_es = Column(BigInteger, nullable=True)
+    closed_estimates = Column(BigInteger, nullable=True)
+    closed_actual = Column(BigInteger, nullable=True)
 
     items = relationship("PlanItem", back_populates="plan",
                          cascade="all, delete-orphan", order_by="PlanItem.sort_order")
@@ -37,8 +37,8 @@ class PlanItem(Base):
     user_id = user_fk()
     plan_id = Column(String, ForeignKey("monthly_plans.id"), nullable=False)
     name = Column(String, nullable=False)
-    E = Column(Integer, nullable=False)         # estimate, paise
-    plan_e = Column(Integer, nullable=True)     # estimate at plan creation
+    E = Column(BigInteger, nullable=False)         # estimate, paise
+    plan_e = Column(BigInteger, nullable=True)     # estimate at plan creation
     type = Column(String, nullable=False, default="daily")  # daily|fixed|occasional
     due = Column(Integer, nullable=True)        # day of month for fixed
     done = Column(Boolean, default=False)
@@ -61,13 +61,13 @@ class PlanChange(Base):
     user_id = user_fk()
     plan_id = Column(String, ForeignKey("monthly_plans.id"), nullable=False)
     key = Column(String, nullable=False)        # "i:<itemId>" or "t:<txnId>"
-    amt = Column(Integer, nullable=False)       # paise, signed
+    amt = Column(BigInteger, nullable=False)       # paise, signed
     cause = Column(String, nullable=False)
     item_name = Column(String, default="")
     hidden = Column(Boolean, default=False)
     date = Column(String, nullable=False)
     approved_at = Column(String, nullable=False)
-    after = Column(Integer, nullable=False)     # ES after this change
+    after = Column(BigInteger, nullable=False)     # ES after this change
 
     plan = relationship("MonthlyPlan", back_populates="changes")
 
@@ -81,9 +81,9 @@ class ExceededRecord(Base):
     item_id = Column(String, nullable=False)
     name = Column(String, nullable=False)
     date = Column(String, nullable=False)
-    over = Column(Integer, nullable=False)      # paise
-    before = Column(Integer, nullable=False)    # ES before
-    after = Column(Integer, nullable=False)     # ES after
+    over = Column(BigInteger, nullable=False)      # paise
+    before = Column(BigInteger, nullable=False)    # ES before
+    after = Column(BigInteger, nullable=False)     # ES after
     hidden = Column(Boolean, default=False)
 
     plan = relationship("MonthlyPlan", back_populates="exceeded")

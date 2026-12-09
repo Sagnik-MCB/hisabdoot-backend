@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from sqlalchemy.exc import DataError, IntegrityError
 
 from app.api.v1.router import api_router
 from app.core.config import settings
@@ -18,6 +19,19 @@ app = FastAPI(
 )
 
 app.add_exception_handler(ApiError, api_error_handler)
+
+
+# Break testing 09 Dec 2026: a database refusal is the caller's problem, not a server crash.
+async def _integrity_error(_, __):   # e.g. two requests made the same row at once
+    return JSONResponse(status_code=409, content={"detail": "conflict"})
+
+
+async def _data_error(_, __):   # e.g. a number too big for its column
+    return JSONResponse(status_code=422, content={"detail": "invalid_value"})
+
+
+app.add_exception_handler(IntegrityError, _integrity_error)
+app.add_exception_handler(DataError, _data_error)
 
 app.add_middleware(
     CORSMiddleware,

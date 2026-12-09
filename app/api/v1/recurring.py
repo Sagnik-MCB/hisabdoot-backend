@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import ensure_strong_unlock, ensure_unlocked, get_current_user, unlock_state, unlock_method
+from app.core.errors import ApiError
 from app.core.scope import check_refs, get_owned, q
 from app.core.security import new_id
 from app.models.recurring import RecurringEntry
@@ -21,7 +22,18 @@ FREQ_STEP = {
 }
 
 
-def next_due(r: RecurringEntry) -> str:
+def _usable(r: RecurringEntry) -> bool:
+    """A row saved before the input rules (break testing 09 Dec 2026) may be unusable: skip it."""
+    try:
+        return (r.type in ("income", "expense") and isinstance(r.amt, int) and 0 < r.amt
+                and len(r.start or "") == 10 and add_days(r.start, 0) >= "2000-01-01")
+    except (TypeError, ValueError):
+        return False
+
+
+def next_due(r: RecurringEntry) -> Optional[str]:
+    if not _usable(r):
+        return None
     unit, step = FREQ_STEP.get(r.freq, ("m", 1))
     k = 0
     d = r.start
@@ -42,6 +54,13 @@ def _out(r: RecurringEntry) -> RecurringOut:
                         next_due=next_due(r))
 
 
+def _kind_matches(db: Session, cat_id: Optional[str], typ: Optional[str]) -> None:
+    from app.models.category import Category
+    c = db.get(Category, cat_id) if cat_id else None
+    if c is not None and typ and c.kind != typ:
+        raise ApiError(422, "cat_kind_mismatch")
+
+
 @router.get("", response_model=List[RecurringOut])
 def list_recurring(inc_hidden: bool = False, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
@@ -57,6 +76,7 @@ def list_recurring(inc_hidden: bool = False, db: Session = Depends(get_db),
 def create_recurring(body: RecurringCreate, db: Session = Depends(get_db),
                      user: User = Depends(get_current_user)):
     check_refs(db, user, cat=body.cat, acc=body.acc)
+    _kind_matches(db, body.cat, body.type)
     r = RecurringEntry(
         id=new_id(), user_id=user.id,
         type=body.type, name=body.name, amt=body.amt, freq=body.freq,
@@ -84,6 +104,7 @@ def update_recurring(rec_id: str, body: RecurringUpdate, db: Session = Depends(g
     if r.hidden and data.get("hidden") is False:
         ensure_strong_unlock(method)   # HIS-48
     check_refs(db, user, cat=data.get("cat"), acc=data.get("acc"))
+    _kind_matches(db, data.get("cat", r.cat), data.get("type", r.type))
     for k, v in data.items():
         setattr(r, k, v)
     db.commit(); db.refresh(r)
@@ -106,6 +127,8 @@ def post_due_entries(db: Session = Depends(get_db), user: User = Depends(get_cur
     posted = []
     months = {mk_of(td)}
     for r in q(db, RecurringEntry, user).filter(RecurringEntry.active == True).all():  # noqa: E712
+        if not _usable(r):
+            continue
         unit, step = FREQ_STEP.get(r.freq, ("m", 1))
         k = 0
         while True:

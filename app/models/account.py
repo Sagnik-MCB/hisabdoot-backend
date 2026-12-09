@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, Boolean, Enum
+from sqlalchemy import BigInteger, Column, String, Integer, Boolean, Enum
 from app.core.database import Base
 from app.models.user import user_fk
 import enum
@@ -22,6 +22,6 @@ class Account(Base):
     user_id = user_fk()
     name = Column(String, nullable=False)
     type = Column(String, nullable=False, default="bank")  # cash|bank|upi|card|wallet
-    opening = Column(Integer, nullable=False, default=0)  # paise
+    opening = Column(BigInteger, nullable=False, default=0)  # paise
     sort_order = Column(Integer, default=0)
     active = Column(Boolean, default=True)

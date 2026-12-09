@@ -3,6 +3,10 @@ from typing import Dict, Literal, Optional, List
 
 ItemType = Literal["daily", "fixed", "occasional"]
 MAX_PAISE = 10_000_000_000   # ₹10 crore, same cap as an entry
+# Break testing 09 Dec 2026: balances and money in hand get a cap too, so huge numbers are a 422
+# and never overflow Postgres BIGINT (a 500). ₹1 lakh crore.
+MAX_BALANCE = 10_000_000_000_000
+MONTH_RE = r"^20\d{2}-(0[1-9]|1[0-2])$"   # 2000-01 .. 2099-12
 
 
 class PlanItemCreate(BaseModel):
@@ -115,8 +119,8 @@ class AlertReadRequest(BaseModel):
 
 
 class MonthlyPlanCreate(BaseModel):
-    month_key: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
-    M: StrictInt = Field(ge=0, le=MAX_PAISE)
+    month_key: str = Field(pattern=MONTH_RE)
+    M: StrictInt = Field(ge=0, le=MAX_BALANCE)
     items: List[PlanItemCreate] = Field(default_factory=list, max_length=200)
 
 

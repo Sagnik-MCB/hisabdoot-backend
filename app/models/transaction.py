@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, Boolean, ForeignKey, Index, JSON, Text
+from sqlalchemy import BigInteger, Column, String, Integer, Boolean, ForeignKey, Index, JSON, Text
 from app.core.database import Base
 from app.models.user import user_fk
 
@@ -9,7 +9,7 @@ class Transaction(Base):
     id = Column(String, primary_key=True)
     user_id = user_fk()
     type = Column(String, nullable=False)      # "income" | "expense" | "transfer"
-    amt = Column(Integer, nullable=False)       # paise
+    amt = Column(BigInteger, nullable=False)       # paise
     date = Column(String, nullable=False)       # YYYY-MM-DD
     time = Column(String, nullable=False, default="13:00")  # HH:MM
     cat = Column(String, ForeignKey("categories.id"), nullable=True)

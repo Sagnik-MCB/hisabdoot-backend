@@ -2,6 +2,8 @@
 
 Export/import both require unlock (HD-10). The client wraps the JSON in its own
 encrypted .hdbak container; the server only sees this JSON."""
+import re
+from datetime import date as _date
 from typing import Any, Dict, List, Optional, Type
 
 from fastapi import APIRouter, Body, Depends
@@ -17,7 +19,8 @@ from app.models import (Account, Alert, AppSettings, Category, Contact, Exceeded
                         MonthlyPlan, PlanChange, PlanItem, RecurringEntry, ShareHistory,
                         Subcategory, Transaction, TransactionTrash, EntryPhoto)
 from app.models.user import User
-from app.schemas.transaction import PHOTO_MAX_B64
+from app.schemas.plan import MAX_BALANCE, MAX_PAISE, MONTH_RE
+from app.schemas.transaction import MAX_AMT, PHOTO_MAX_B64
 from app.services.calc import today_str
 from app.services.seed import ensure_settings
 
@@ -82,6 +85,60 @@ def export_backup(db: Session = Depends(get_db), user: User = Depends(get_curren
 
 def _invalid(msg: str, **extra) -> ApiError:
     return ApiError(422, "invalid_backup", reason=msg, **extra)
+
+
+INT_LIMIT = 10 ** 15   # any whole number in a backup; far below Postgres BIGINT
+
+
+def _day(v: Any) -> bool:
+    try:
+        return isinstance(v, str) and len(v) == 10 and _date.fromisoformat(v).year >= 2000
+    except ValueError:
+        return False
+
+
+def _check_values(out: Dict[str, List[dict]]) -> None:
+    """Break testing 09 Dec 2026: a backup with a negative amount, a bad date or type, or a
+    month like "zz" was imported and then made the app show wrong figures or fail (500).
+    Every row must follow the same rules as the app's own forms."""
+    for key, rows in out.items():
+        for i, r in enumerate(rows):
+            for col, v in r.items():
+                if isinstance(v, int) and not isinstance(v, bool) and abs(v) > INT_LIMIT:
+                    raise _invalid(f"{key}[{i}].{col} is too large")
+    for i, t in enumerate(out["transactions"]):
+        where = f"transactions[{i}]"
+        if t.get("type") not in ("income", "expense", "transfer"):
+            raise _invalid(f"{where}.type")
+        if not (isinstance(t.get("amt"), int) and 0 < t["amt"] <= MAX_AMT):
+            raise _invalid(f"{where}.amt")
+        if not _day(t.get("date")):
+            raise _invalid(f"{where}.date")
+        if t.get("time") is not None and not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", t["time"]):
+            raise _invalid(f"{where}.time")
+        if t["type"] == "transfer" and (not t.get("to_acc") or t["to_acc"] == t.get("acc")):
+            raise _invalid(f"{where}.to_acc")
+    for i, p in enumerate(out["plans"]):
+        if not isinstance(p.get("month_key"), str) or not re.fullmatch(MONTH_RE, p["month_key"]):
+            raise _invalid(f"plans[{i}].month_key")
+        for col in ("M", "M0"):
+            v = p.get(col)
+            if v is not None and not 0 <= v <= MAX_BALANCE:
+                raise _invalid(f"plans[{i}].{col}")
+    for i, it in enumerate(out["plan_items"]):
+        for col in ("E", "plan_e"):
+            v = it.get(col)
+            if v is not None and not 0 <= v <= MAX_PAISE:
+                raise _invalid(f"plan_items[{i}].{col}")
+        if it.get("due") is not None and not 1 <= it["due"] <= 31:
+            raise _invalid(f"plan_items[{i}].due")
+    for i, a in enumerate(out["accounts"]):
+        if a.get("opening") is not None and a["opening"] > MAX_BALANCE:
+            raise _invalid(f"accounts[{i}].opening")
+    for i, r in enumerate(out["recurring"]):
+        if (r.get("type") not in ("income", "expense") or not isinstance(r.get("amt"), int)
+                or not 0 < r["amt"] <= MAX_AMT or not _day(r.get("start"))):
+            raise _invalid(f"recurring[{i}]")
 
 
 def _validate(raw: dict) -> Dict[str, List[dict]]:
@@ -149,6 +206,7 @@ def _validate(raw: dict) -> Dict[str, List[dict]]:
     months = [p["month_key"] for p in out["plans"]]
     if len(months) != len(set(months)):
         raise _invalid("duplicate month_key in plans")
+    _check_values(out)
     out["_settings"] = data.get("settings") if isinstance(data.get("settings"), dict) else {}
     return out
 
