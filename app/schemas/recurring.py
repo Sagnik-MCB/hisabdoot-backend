@@ -19,8 +19,9 @@ def _rec_date(v: Optional[str]) -> Optional[str]:
         d = _date.fromisoformat(v)
     except (TypeError, ValueError):
         raise ValueError("date must be YYYY-MM-DD")
-    if len(v) != 10 or d.year < 2000:
-        raise ValueError("date must be YYYY-MM-DD from 2000")
+    # 2nd break test 09 Dec 2026: "9999-12-31" made working out the next date fail (500)
+    if len(v) != 10 or not 2000 <= d.year <= 2100:
+        raise ValueError("date must be YYYY-MM-DD between 2000 and 2100")
     return v
 
 

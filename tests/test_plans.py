@@ -74,10 +74,13 @@ def test_no_entry_without_a_plan(client, db):
     rec = client.post(f"{API}/recurring", headers=h, json={
         "type": "expense", "name": "Netflix", "amt": 500, "freq": "monthly",
         "start": f"{prev}-03", "acc": cash, "cat": cat["id"]}).json()
-    assert client.post(f"{API}/recurring/post-due", headers=h).json()["posted"] == []
+    # 2nd break test 09 Dec 2026: last month (no plan) waits; this month (plan saved) is posted
+    first = client.post(f"{API}/recurring/post-due", headers=h).json()["posted"]
+    assert first == (["Netflix"] if today_str()[8:10] >= "03" else [])
     make_plan(client, h, prev)
     posted = client.post(f"{API}/recurring/post-due", headers=h).json()["posted"]
-    assert posted and set(posted) == {"Netflix"} and rec["id"]   # last month (and this month once due)
+    assert posted == ["Netflix"] and rec["id"]   # last month's, once its plan is saved
+    assert client.post(f"{API}/recurring/post-due", headers=h).json()["posted"] == []
 
 
 def test_money_correction_needs_approval(client):

@@ -139,6 +139,10 @@ def _check_values(out: Dict[str, List[dict]]) -> None:
         if (r.get("type") not in ("income", "expense") or not isinstance(r.get("amt"), int)
                 or not 0 < r["amt"] <= MAX_AMT or not _day(r.get("start"))):
             raise _invalid(f"recurring[{i}]")
+        sk = r.get("skipped")
+        if sk is not None and (not isinstance(sk, str) or len(sk) > 5000
+                               or not all(_day(x) for x in sk.split(",") if x)):
+            raise _invalid(f"recurring[{i}].skipped")
 
 
 def _validate(raw: dict) -> Dict[str, List[dict]]:

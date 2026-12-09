@@ -136,9 +136,17 @@ def create_access_token(user_id: str, token_version: int = 0) -> str:
                         tv=token_version)
 
 
-def create_unlock_token(user_id: str, method: str = "password") -> str:
-    """`m` says how the user unlocked (password | pattern | bio), see HIS-48."""
-    return create_token(user_id, "unlock", timedelta(seconds=settings.UNLOCK_TOKEN_SECONDS), m=method)
+def password_key(pw_hash: Optional[str]) -> str:
+    """Short fingerprint of the stored app password hash. Unlock tokens carry it, so a password
+    change or reset ends every unlock made before it (break testing 09 Dec 2026)."""
+    return hashlib.sha256((pw_hash or "").encode()).hexdigest()[:16]
+
+
+def create_unlock_token(user_id: str, method: str = "password", pw_hash: Optional[str] = "") -> str:
+    """`m` says how the user unlocked (password | pattern | bio), see HIS-48; `pk` ties the
+    token to the current app password."""
+    return create_token(user_id, "unlock", timedelta(seconds=settings.UNLOCK_TOKEN_SECONDS), m=method,
+                        pk=password_key(pw_hash))
 
 
 class TokenExpired(Exception):

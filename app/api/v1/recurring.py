@@ -26,7 +26,8 @@ def _usable(r: RecurringEntry) -> bool:
     """A row saved before the input rules (break testing 09 Dec 2026) may be unusable: skip it."""
     try:
         return (r.type in ("income", "expense") and isinstance(r.amt, int) and 0 < r.amt
-                and len(r.start or "") == 10 and add_days(r.start, 0) >= "2000-01-01")
+                and len(r.start or "") == 10 and "2000-01-01" <= add_days(r.start, 0) <= "2100-12-31"
+                and (not r.last or (len(r.last) == 10 and r.last <= "2100-12-31")))
     except (TypeError, ValueError):
         return False
 
@@ -126,9 +127,37 @@ def post_due_entries(db: Session = Depends(get_db), user: User = Depends(get_cur
     td = today_str()
     posted = []
     months = {mk_of(td)}
+
+    def post(r: RecurringEntry, d: str, plan) -> None:
+        item_id = None
+        if r.type == "expense" and r.item_name:
+            it = next((i for i in plan.items if not i.removed and i.name == r.item_name), None)
+            if it:
+                item_id = it.id
+        db.add(Transaction(
+            id=new_id(), user_id=user.id,
+            type=r.type, amt=r.amt, date=d, time="09:00",
+            cat=r.cat, sub=None, acc=r.acc,
+            item_id=item_id, note=r.name, tags=["recurring"],
+            hidden=r.hidden, rec_id=r.id,
+            oneoff=False, pre_plan=False,
+        ))
+        posted.append(r.name)
+        months.add(mk_of(d))
+
     for r in q(db, RecurringEntry, user).filter(RecurringEntry.active == True).all():  # noqa: E712
         if not _usable(r):
             continue
+        # 2nd break test 09 Dec 2026: a past month that never got a plan stopped every later
+        # entry. Its date now waits in `skipped` and is posted once that month's plan is saved,
+        # while later months go on as usual.
+        waiting = []
+        for d in [x for x in (r.skipped or "").split(",") if x]:
+            plan = get_plan(db, user.id, mk_of(d))
+            if plan:
+                post(r, d, plan)
+            else:
+                waiting.append(d)
         unit, step = FREQ_STEP.get(r.freq, ("m", 1))
         k = 0
         while True:
@@ -144,27 +173,15 @@ def post_due_entries(db: Session = Depends(get_db), user: User = Depends(get_cur
                 k += 1
                 continue
             plan = get_plan(db, user.id, mk_of(d))
-            if not plan:
-                break   # no entry without a plan: posted once that month's plan is saved
-            item_id = None
-            if r.type == "expense" and r.item_name:
-                if plan:
-                    it = next((i for i in plan.items
-                               if not i.removed and i.name == r.item_name), None)
-                    if it:
-                        item_id = it.id
-            db.add(Transaction(
-                id=new_id(), user_id=user.id,
-                type=r.type, amt=r.amt, date=d, time="09:00",
-                cat=r.cat, sub=None, acc=r.acc,
-                item_id=item_id, note=r.name, tags=["recurring"],
-                hidden=r.hidden, rec_id=r.id,
-                oneoff=False, pre_plan=False,
-            ))
+            if plan:
+                post(r, d, plan)
+            elif mk_of(d) < mk_of(td):
+                waiting.append(d)
+            else:
+                break   # this month: posted once its plan is saved
             r.last = d
-            posted.append(r.name)
-            months.add(mk_of(d))
             k += 1
+        r.skipped = ",".join(sorted(set(waiting))[-400:])
     db.commit()
     for mk in sorted(months):
         run_checks(db, user.id, mk)

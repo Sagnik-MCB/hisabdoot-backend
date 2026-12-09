@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.errors import ApiError
-from app.core.security import TokenExpired, decode_token
+from app.core.security import TokenExpired, decode_token, password_key
 from app.models.user import User
 
 _bearer = HTTPBearer(auto_error=False)
@@ -32,22 +32,8 @@ def get_current_user(creds: Optional[HTTPAuthorizationCredentials] = Depends(_be
     return user
 
 
-def unlock_state(x_unlock: Optional[str] = Header(None, alias="X-Unlock"),
-                 user: User = Depends(get_current_user)) -> bool:
-    """True when the request carries a valid unlock token for the current user."""
-    if not x_unlock:
-        return False
-    try:
-        data = decode_token(x_unlock, "unlock")
-    except TokenExpired:
-        return False
-    return bool(data and data.get("sub") == user.id)
-
-
-def unlock_method(x_unlock: Optional[str] = Header(None, alias="X-Unlock"),
-                  user: User = Depends(get_current_user)) -> Optional[str]:
-    """How the current unlock was made: password | pattern | bio, or None when not unlocked.
-    Tokens made before HIS-48 carry no method and count as password."""
+def _unlock_data(x_unlock: Optional[str], user: User, db: Session) -> Optional[dict]:
+    """The unlock token's claims when it is valid for this user and the current app password."""
     if not x_unlock:
         return None
     try:
@@ -56,7 +42,24 @@ def unlock_method(x_unlock: Optional[str] = Header(None, alias="X-Unlock"),
         return None
     if not data or data.get("sub") != user.id:
         return None
-    return data.get("m") or "password"
+    from app.models.settings import AppSettings
+    s = db.query(AppSettings).filter(AppSettings.user_id == user.id).first()
+    if data.get("pk") != password_key(s.pw_hash if s else ""):
+        return None   # made before a password change or reset
+    return data
+
+
+def unlock_state(x_unlock: Optional[str] = Header(None, alias="X-Unlock"),
+                 user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> bool:
+    """True when the request carries a valid unlock token for the current user."""
+    return _unlock_data(x_unlock, user, db) is not None
+
+
+def unlock_method(x_unlock: Optional[str] = Header(None, alias="X-Unlock"),
+                  user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> Optional[str]:
+    """How the current unlock was made: password | pattern | bio, or None when not unlocked."""
+    data = _unlock_data(x_unlock, user, db)
+    return (data.get("m") or "password") if data else None
 
 
 def ensure_strong_unlock(method: Optional[str]) -> None:
@@ -90,5 +93,5 @@ def reveal_hidden(request: Request, x_unlock: Optional[str] = Header(None, alias
     from app.services.calc import REVEAL_KEY
     if request.method != "GET" and not request.url.path.endswith("/transactions/preview"):
         return
-    if unlock_state(x_unlock, user):
+    if unlock_state(x_unlock, user, db):
         db.info[REVEAL_KEY] = True

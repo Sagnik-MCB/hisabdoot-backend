@@ -14,6 +14,8 @@ class RecurringEntry(Base):
     freq = Column(String, nullable=False)       # daily|weekly|monthly|quarterly|halfyearly|yearly
     start = Column(String, nullable=False)      # YYYY-MM-DD
     last = Column(String, default="")           # last posted date
+    # past due dates whose month has no plan yet, comma separated; posted once it has one
+    skipped = Column(String, nullable=False, default="", server_default="")
     cat = Column(String, ForeignKey("categories.id"), nullable=False)
     acc = Column(String, ForeignKey("accounts.id"), nullable=False)
     item_name = Column(String, default="")     # estimate item name to link to

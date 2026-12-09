@@ -54,8 +54,12 @@ def test_unlock_required_endpoints(client):
                        json={"current_password": "app-pass-1", "new_password": "12345"}).status_code == 422
     assert client.post(f"{API}/settings/change-password", headers=hu,
                        json={"current_password": "wrong!", "new_password": "newpass1"}).status_code == 401
-    assert client.post(f"{API}/settings/change-password", headers=hu,
-                       json={"current_password": "app-pass-1", "new_password": "newpass1"}).status_code == 200
+    r = client.post(f"{API}/settings/change-password", headers=hu,
+                    json={"current_password": "app-pass-1", "new_password": "newpass1"})
+    assert r.status_code == 200
+    # the old unlock ends with the old password; the response carries a new one
+    assert client.patch(f"{API}/settings/security", headers=hu, json={"app_lock": True}).status_code == 403
+    hu = auth(t, r.json()["unlock_token"])
     assert client.post(f"{API}/settings/unlock", headers=h,
                        json={"method": "password", "credential": "newpass1"}).status_code == 200
     # security patch cannot write hashes any more
@@ -75,9 +79,10 @@ def test_recovery_key_flow_and_reset_rotates(client):
     t = register(client)
     unlock = onboard(client, t, "app-pass-1", "1234")
     h = auth(t)
-    key1 = client.post(f"{API}/settings/recovery-key/initial", headers=h).json()["key"]
+    assert client.post(f"{API}/settings/recovery-key/initial", headers=h).status_code == 403
+    key1 = client.post(f"{API}/settings/recovery-key/initial", headers=auth(t, unlock)).json()["key"]
     assert len(key1) == 19 and key1.count("-") == 3
-    assert client.post(f"{API}/settings/recovery-key/initial", headers=h).status_code == 409
+    assert client.post(f"{API}/settings/recovery-key/initial", headers=auth(t, unlock)).status_code == 409
 
     bad = client.post(f"{API}/settings/reset-password", headers=h,
                       json={"recovery_key": "AAAA-BBBB-CCCC-DDDD", "new_password": "fresh-pw"})
