@@ -2,6 +2,7 @@
 Calculation engine — mirrors the prototype's JavaScript engine exactly.
 All amounts are in paise (integer). Dates are ISO strings "YYYY-MM-DD".
 """
+import hashlib
 from contextlib import contextmanager
 from typing import List, Dict, Optional, Tuple
 from datetime import date, datetime, timedelta, timezone
@@ -112,6 +113,12 @@ for _ev in ("after_flush", "after_commit", "after_rollback", "after_soft_rollbac
 def get_plan(db: Session, user_id: str, mk: str) -> Optional[MonthlyPlan]:
     return db.query(MonthlyPlan).filter(MonthlyPlan.user_id == user_id,
                                         MonthlyPlan.month_key == mk).first()
+
+
+def lock_plan(db: Session, plan: MonthlyPlan) -> None:
+    """Hold the plan row until this request commits (Postgres SELECT ... FOR UPDATE), so two
+    approvals of one month cannot both count the same change. A no-op on SQLite."""
+    db.query(MonthlyPlan.id).filter(MonthlyPlan.id == plan.id).with_for_update().one()
 
 
 def balances(db: Session, user_id: str, upto: Optional[str] = None) -> Dict[str, int]:
@@ -520,15 +527,25 @@ def approve(db: Session, user_id: str, keys: List[str], mk: str,
     plan = get_plan(db, user_id, mk)
     if not plan:
         return
+    # Read the plan again (after the caller's lock): another request may have approved meanwhile.
+    db.expire_all()
+    _clear_cache(db)
     after = approved_es(plan)
     pending = {p["key"]: p for p in pending_list(db, user_id, mk, td)}
-    for key in keys:
+    done = {}
+    for c in plan.changes:
+        n, total = done.get(c.key, (0, 0))
+        done[c.key] = (n + 1, total + c.amt)
+    for key in dict.fromkeys(keys):   # a key sent twice counts once
         if key not in pending:
             continue
         c_data = pending[key]
         after += c_data["amt"]
+        # Break testing 09 Dec 2026: the id comes from what was approved for this key so far,
+        # so two approvals racing on the same state make the same id and only one is saved.
+        n, total = done.get(key, (0, 0))
         change = PlanChange(
-            id=new_id(),
+            id=hashlib.sha256(f"{plan.id}|{key}|{n}|{total}".encode()).hexdigest()[:32],
             user_id=user_id,
             plan_id=plan.id,
             key=key,

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, Boolean, ForeignKey
+from sqlalchemy import BigInteger, Column, String, Integer, Boolean, ForeignKey
 from app.core.database import Base
 from app.models.user import user_fk
 
@@ -10,7 +10,7 @@ class RecurringEntry(Base):
     user_id = user_fk()
     type = Column(String, nullable=False)       # income|expense
     name = Column(String, nullable=False)
-    amt = Column(Integer, nullable=False)       # paise
+    amt = Column(BigInteger, nullable=False)       # paise
     freq = Column(String, nullable=False)       # daily|weekly|monthly|quarterly|halfyearly|yearly
     start = Column(String, nullable=False)      # YYYY-MM-DD
     last = Column(String, default="")           # last posted date

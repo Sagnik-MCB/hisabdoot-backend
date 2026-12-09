@@ -1,8 +1,11 @@
+import base64
+import binascii
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -363,7 +366,12 @@ def restore_transaction(txn_id: str, db: Session = Depends(get_db),
     prev = formula_es(db, user.id, mk)
     db.add(t)
     db.delete(tr)
-    db.commit(); db.refresh(t)
+    try:
+        db.commit()
+    except IntegrityError:   # break testing 09 Dec 2026: two undo taps at once
+        db.rollback()
+        raise ApiError(409, "already_exists")
+    db.refresh(t)
     fresh = run_checks(db, user.id, mk, prev)
     db.refresh(t)
     t.new_alerts = fresh   # HIS-38: shown once as a toast
@@ -388,6 +396,10 @@ def put_photo(txn_id: str, body: PhotoIn, db: Session = Depends(get_db),
         raise ApiError(422, "photo_must_be_encrypted")
     if len(blob) > PHOTO_MAX_B64:
         raise ApiError(413, "photo_too_large")
+    try:   # break testing 09 Dec 2026: only real base64 is stored
+        base64.b64decode(blob, validate=True)
+    except (binascii.Error, ValueError):
+        raise ApiError(422, "photo_invalid")
     p = q(db, EntryPhoto, user).filter(EntryPhoto.txn_id == t.id).first()
     if p is None:
         p = EntryPhoto(id=new_id(), user_id=user.id, txn_id=t.id, created_at=_now_iso())
