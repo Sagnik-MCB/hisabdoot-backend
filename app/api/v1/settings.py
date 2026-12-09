@@ -3,6 +3,7 @@ from datetime import date
 from typing import Dict, List
 
 from fastapi import APIRouter, Depends, Response
+from sqlalchemy import case, func, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings as cfg
@@ -71,18 +72,37 @@ def _out(s: AppSettings) -> SettingsOut:
 
 
 # ── lockout helpers (3 fails -> 30 s, doubling, max 600 s) ───────────────────
+# Break testing 09 Dec 2026: 40 guesses sent at once were all checked (the counter was read
+# before any of them failed). Each attempt is now counted in one atomic UPDATE before the
+# secret is checked, and the attempt that reaches the limit sets the lock in that same UPDATE,
+# so parallel requests past the limit are refused before they are checked.
 
-def _check_lock(s: AppSettings) -> None:
-    if s.locked_until and s.locked_until > _now_ms():
+def _lock_ms(n):
+    """locked_until for the n-th failed attempt in a row (SQL expression on `fails`)."""
+    return case((n < 3, func.coalesce(AppSettings.locked_until, 0)),
+                (n == 3, _now_ms() + 30_000), (n == 4, _now_ms() + 60_000),
+                (n == 5, _now_ms() + 120_000), (n == 6, _now_ms() + 240_000),
+                (n == 7, _now_ms() + 480_000), else_=_now_ms() + 600_000)
+
+
+def _begin_attempt(db: Session, s: AppSettings) -> None:
+    """Count one attempt (assumed wrong until checked) or refuse with 429 while locked."""
+    n = func.coalesce(AppSettings.fails, 0) + 1
+    res = db.execute(
+        update(AppSettings)
+        .where(AppSettings.id == s.id, func.coalesce(AppSettings.locked_until, 0) <= _now_ms())
+        .values(fails=n, locked_until=_lock_ms(n))
+        .execution_options(synchronize_session=False))
+    db.commit()
+    db.refresh(s)
+    if res.rowcount == 0:
         raise ApiError(429, "too_many_attempts", locked_until=s.locked_until)
 
 
-def _register_fail(db: Session, s: AppSettings, detail: str = "invalid_credential") -> ApiError:
-    s.fails = (s.fails or 0) + 1
-    if s.fails >= 3:
-        delay = min(600, 30 * 2 ** min(s.fails - 3, 5))
-        s.locked_until = _now_ms() + delay * 1000
-    db.commit()
+def _failed(s: AppSettings, detail: str = "invalid_credential") -> ApiError:
+    """The attempt was already counted by _begin_attempt."""
+    if (s.fails or 0) < 3:
+        return ApiError(401, detail, fails=s.fails or 0, locked_until=0)
     return ApiError(401, detail, fails=s.fails, locked_until=s.locked_until or 0)
 
 
@@ -215,13 +235,13 @@ def onboard(body: OnboardIn, db: Session = Depends(get_db), user: User = Depends
     s.onboarded = True
     _reset_fails(s)
     db.commit()
-    return OnboardOut(**_out(s).model_dump(), unlock_token=create_unlock_token(user.id))
+    return OnboardOut(**_out(s).model_dump(), unlock_token=create_unlock_token(user.id, pw_hash=s.pw_hash))
 
 
 @router.post("/unlock")
 def unlock(body: UnlockIn, db: Session = Depends(get_db), user: User = Depends(get_current_user),
            s: AppSettings = Depends(_settings_dep)):
-    _check_lock(s)
+    _begin_attempt(db, s)
     if body.method == "password":
         ok = _verify_password(s, body.credential)
     elif body.method == "pattern":
@@ -229,20 +249,27 @@ def unlock(body: UnlockIn, db: Session = Depends(get_db), user: User = Depends(g
     else:
         ok = bool(s.bio_hash) and verify_app_secret(body.credential, s.bio_hash)[0]
     if not ok:
-        raise _register_fail(db, s)
+        raise _failed(s)
     _reset_fails(s)
     db.commit()
-    return {"unlock_token": create_unlock_token(user.id, body.method), "expires_in": cfg.UNLOCK_TOKEN_SECONDS}
+    return {"unlock_token": create_unlock_token(user.id, body.method, s.pw_hash),
+            "expires_in": cfg.UNLOCK_TOKEN_SECONDS}
 
 
 @router.post("/change-password", dependencies=[Depends(require_strong_unlock)])
 def change_password(body: ChangePasswordIn, db: Session = Depends(get_db),
-                    s: AppSettings = Depends(_settings_dep)):
+                    user: User = Depends(get_current_user), s: AppSettings = Depends(_settings_dep),
+                    method: str | None = Depends(unlock_method)):
+    # wrong current passwords count towards the same lockout as unlocking
+    _begin_attempt(db, s)
     if s.pw_hash and not _verify_password(s, body.current_password):
-        raise ApiError(401, "invalid_credential")
+        raise _failed(s)
+    _reset_fails(s)
     s.pw_hash = hash_secret(body.new_password)
     db.commit()
-    return {"ok": True}
+    # unlock tokens made with the old password stop working; this one replaces the caller's
+    return {"ok": True, "unlock_token": create_unlock_token(user.id, method or "password", s.pw_hash),
+            "expires_in": cfg.UNLOCK_TOKEN_SECONDS}
 
 
 @router.post("/set-pattern", dependencies=[Depends(require_strong_unlock)])
@@ -255,8 +282,13 @@ def set_pattern(body: SetPatternIn, db: Session = Depends(get_db),
 
 # ── recovery key (HIS-17) ────────────────────────────────────────────────────
 
-@router.post("/recovery-key/initial")
+@router.post("/recovery-key/initial", dependencies=[Depends(require_strong_unlock)])
 def recovery_initial(db: Session = Depends(get_db), s: AppSettings = Depends(_settings_dep)):
+    # Break testing 09 Dec 2026: before onboarding, an access token alone could make the first
+    # recovery key and then reset the app password with it. Now it needs the unlock that
+    # onboarding (or the password) gives.
+    if not s.onboarded:
+        raise ApiError(409, "not_onboarded")
     if s.recovery_hash:
         raise ApiError(409, "recovery_exists")
     key = new_recovery_key()
@@ -289,9 +321,9 @@ def recovery_commit(body: RecoveryCommitIn, db: Session = Depends(get_db),
 @router.post("/reset-password")
 def reset_password(body: ResetPasswordIn, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user), s: AppSettings = Depends(_settings_dep)):
-    _check_lock(s)
+    _begin_attempt(db, s)
     if not s.recovery_hash or not _verify_recovery(s, body.recovery_key):
-        raise _register_fail(db, s, "invalid_recovery_key")
+        raise _failed(s, "invalid_recovery_key")
     new_key = new_recovery_key()
     s.pw_hash = hash_secret(body.new_password)
     s.pattern_hash = ""
@@ -301,7 +333,7 @@ def reset_password(body: ResetPasswordIn, db: Session = Depends(get_db),
     _reset_fails(s)
     db.commit()
     # Client must now re-wrap its DEK (PUT /settings/keys) with the new password + new key.
-    return {"unlock_token": create_unlock_token(user.id), "expires_in": cfg.UNLOCK_TOKEN_SECONDS,
+    return {"unlock_token": create_unlock_token(user.id, pw_hash=s.pw_hash), "expires_in": cfg.UNLOCK_TOKEN_SECONDS,
             "new_recovery_key": new_key}
 
 
