@@ -8,6 +8,7 @@ class ShareHistoryOut(BaseModel):
     date: str
     period: str
     pages: int
+    created_at: Optional[str] = None
     # CT-06: WhatsApp does not report delivery, so every share is "started"
     status: Literal["started"] = "started"
 

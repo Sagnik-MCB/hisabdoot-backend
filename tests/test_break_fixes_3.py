@@ -181,3 +181,13 @@ def test_entry_of_hidden_item_says_so(c):
     rows = c.get(f"{API}/transactions?inc_hidden=true", headers=hu).json()
     assert [r["item_hidden"] for r in rows if r["id"] == t["id"]] == [True]
     assert all(r["id"] != t["id"] for r in c.get(f"{API}/transactions", headers=h).json())
+
+
+def test_same_day_shares_newest_first(c):
+    a = register(c, email="shr@hisab.dev"); h = auth(a)
+    for pages in (2, 6, 3):
+        r = c.post(f"{API}/contacts/share", headers=h, json={"name": "Ravi", "phone": "9876543210", "period": "Dec 2026", "pages": pages})
+        assert r.status_code == 200, r.text
+    hist = r.json()["history"]
+    assert [x["pages"] for x in hist] == [3, 6, 2]
+    assert [x["pages"] for x in c.get(f"{API}/contacts", headers=h).json()[0]["history"]] == [3, 6, 2]
