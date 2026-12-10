@@ -2,6 +2,8 @@
 Report data service — mirrors prototype reportData() and buildReport().
 """
 from typing import List, Dict, Any, Optional
+from datetime import date as _date
+from app.core.errors import ApiError
 from sqlalchemy.orm import Session
 
 from app.models.transaction import Transaction
@@ -19,6 +21,9 @@ NOTE_MAX = 120
 TX_SLOT = "\x00TX\x00"
 
 PAL = ["#08765D","#F4B740","#E45D50","#3B6FD4","#7BD3B1","#8B5CC4","#C2417A","#6B7C86"]
+
+
+MAX_RANGE_DAYS = 3660
 
 
 def _range(period: ReportPeriod):
@@ -48,6 +53,9 @@ def _range(period: ReportPeriod):
         b = period.to_date or today_str()
         if a > b:
             a, b = b, a
+        # 3rd break test 10 Dec 2026: 2000-2100 took 40 s; a custom range is at most 10 years
+        if (_date.fromisoformat(b) - _date.fromisoformat(a)).days > MAX_RANGE_DAYS:
+            raise ApiError(422, "range_too_long", max_days=MAX_RANGE_DAYS)
         return a, b, f"{_d_full(a)} to {_d_full(b)}"
 
 

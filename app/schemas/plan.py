@@ -120,7 +120,9 @@ class AlertReadRequest(BaseModel):
 
 class MonthlyPlanCreate(BaseModel):
     month_key: str = Field(pattern=MONTH_RE)
-    M: StrictInt = Field(ge=0, le=MAX_BALANCE)
+    # 3rd break test 10 Dec 2026: money in hand equals the accounts' total, which is negative
+    # when a card is spent beyond the cash; ge=0 made the month's plan impossible to save.
+    M: StrictInt = Field(ge=-MAX_BALANCE, le=MAX_BALANCE)
     items: List[PlanItemCreate] = Field(default_factory=list, max_length=200)
 
 

@@ -185,12 +185,18 @@ def _visible_counts(db: Session, user_id: str, dates) -> dict:
     return out
 
 
+MAX_DAYS_PATCH = 400
+MAX_CHOICES = 1000
+
+
 @router.patch("/days")
 def update_days(days: Dict[str, str], db: Session = Depends(get_db),
                 s: AppSettings = Depends(_settings_dep)):
     """HIS-54/57/58: {date: done|none|pending}. "none" on a day that has visible entries is
     stored as "done" (decision 06 Dec 2026); nothing is deleted."""
     today = today_str()
+    if len(days) > MAX_DAYS_PATCH:   # 3rd break test 10 Dec 2026
+        raise ApiError(422, "too_many_days")
     for d, v in days.items():
         try:
             ok = date.fromisoformat(d).isoformat() == d
@@ -218,7 +224,13 @@ def pending_days(db: Session = Depends(get_db), s: AppSettings = Depends(_settin
 @router.patch("/last-choice")
 def update_last_choice(choices: dict, db: Session = Depends(get_db),
                        s: AppSettings = Depends(_settings_dep)):
-    s.last_choice = {**(s.last_choice or {}), **choices}
+    # 3rd break test 10 Dec 2026: a 5 MB dict was saved and sent back with every GET /settings
+    merged = {**(s.last_choice or {}), **choices}
+    if (len(merged) > MAX_CHOICES
+            or any(not isinstance(k, str) or len(k) > 100 or not isinstance(v, str) or len(v) > 500
+                   for k, v in choices.items())):
+        raise ApiError(422, "validation_error")
+    s.last_choice = merged
     db.commit()
     return s.last_choice
 

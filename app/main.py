@@ -5,6 +5,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DataError, IntegrityError
 
 from app.api.v1.router import api_router
+from app.core.body_limit import BodyLimitMiddleware
 from app.core.config import settings
 from app.core.database import engine
 from app.core.errors import ApiError, api_error_handler
@@ -33,6 +34,7 @@ async def _data_error(_, __):   # e.g. a number too big for its column
 app.add_exception_handler(IntegrityError, _integrity_error)
 app.add_exception_handler(DataError, _data_error)
 
+app.add_middleware(BodyLimitMiddleware)   # inside CORS, so a 413 still carries CORS headers
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,

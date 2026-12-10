@@ -19,6 +19,20 @@ def q(db: Session, model: Type[T], user) -> Query:
     return db.query(model).filter(model.user_id == uid(user))
 
 
+def lock_user(db: Session, user) -> None:
+    """3rd break test 10 Dec 2026: serialize one user's check-then-write requests (unique names,
+    limits, recurring posting). A no-op UPDATE of the user's row holds a row lock on Postgres
+    and the write lock on SQLite until the request commits; other users are not blocked."""
+    from sqlalchemy import update
+    from app.models.user import User
+    db.execute(update(User).where(User.id == uid(user)).values(id=User.id))
+
+
+def too_many(db: Session, model, user, limit: int, *filters) -> None:
+    if q(db, model, user).filter(*filters).count() >= limit:
+        raise ApiError(422, "limit_reached", limit=limit)
+
+
 def get_owned(db: Session, model: Type[T], obj_id: Optional[str], user, detail: str = "not_found") -> T:
     if not obj_id:
         raise ApiError(404, detail)

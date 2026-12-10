@@ -123,7 +123,7 @@ def _check_values(out: Dict[str, List[dict]]) -> None:
             raise _invalid(f"plans[{i}].month_key")
         for col in ("M", "M0"):
             v = p.get(col)
-            if v is not None and not 0 <= v <= MAX_BALANCE:
+            if v is not None and not -MAX_BALANCE <= v <= MAX_BALANCE:
                 raise _invalid(f"plans[{i}].{col}")
     for i, it in enumerate(out["plan_items"]):
         for col in ("E", "plan_e"):
@@ -168,6 +168,16 @@ def _validate(raw: dict) -> Dict[str, List[dict]]:
         out[key] = parsed
     if not any(out.values()):
         raise _invalid("backup is empty")
+    # 3rd break test 10 Dec 2026: the same limits as adding them one by one
+    from collections import Counter
+    from app.api.v1.accounts import MAX_ACCOUNTS
+    from app.api.v1.categories import MAX_CATEGORIES, MAX_SUBS
+    from app.api.v1.contacts import MAX_CONTACTS
+    for key, n in (("categories", MAX_CATEGORIES), ("accounts", MAX_ACCOUNTS), ("contacts", MAX_CONTACTS)):
+        if len(out.get(key) or []) > n:
+            raise _invalid(f"too many {key}", limit=n)
+    if any(c > MAX_SUBS for c in Counter(s.get("category_id") for s in out.get("subcategories") or []).values()):
+        raise _invalid("too many subcategories", limit=MAX_SUBS)
 
     for t in out["transactions"]:
         for col in ("cat", "sub", "to_acc", "item_id", "rec_id"):
