@@ -165,6 +165,7 @@ class PreviewSide(BaseModel):
 class PreviewItem(BaseModel):
     id: str
     name: str
+    enc_name: Optional[str] = None
     before: dict
     after: dict
 

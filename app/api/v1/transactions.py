@@ -21,7 +21,7 @@ from app.models.user import User
 from app.schemas.transaction import (PHOTO_MAX_B64, PHOTO_MIMES, PhotoIn, PhotoOut, PreviewIn, PreviewItem,
                                      PreviewOut, PreviewSide, TransactionCreate,
                                      TransactionOut, TransactionUpdate)
-from app.services.calc import (forecast_es, formula_es, get_plan, hidden_item_ids, is_hidden, item_stats,
+from app.services.calc import (forecast_es, formula_es, get_plan, hid, hidden_item_ids, is_hidden, item_stats,
                                mk_of, require_plan,
                                run_checks, today_str)
 
@@ -236,7 +236,9 @@ def preview_transaction(body: PreviewIn, db: Session = Depends(get_db),
     mk = mk_of(data["date"])
     plan = require_plan(db, user.id, data["date"])
     item_ids = [i for i in {data.get("item_id"), old.item_id if old else None} if i]
-    items = {it.id: it for it in plan.items if it.id in item_ids and not it.removed and not it.hidden}
+    # Checklist run 10 Dec 2026: while hidden data is shown, a hidden item is previewed too
+    # (figures as if never hidden); its name goes out encrypted for the phone to open.
+    items = {it.id: it for it in plan.items if it.id in item_ids and not it.removed and not hid(db, it.hidden)}
 
     def side():
         return (PreviewSide(formula_es=formula_es(db, user.id, mk), forecast_es=forecast_es(db, user.id, mk)),
@@ -255,7 +257,8 @@ def preview_transaction(body: PreviewIn, db: Session = Depends(get_db),
     finally:
         db.rollback()   # nothing changes until the entry is saved (ES-07)
     return PreviewOut(month_key=mk, before=b, after=a,
-                      items=[PreviewItem(id=i, name=it.name, before=b_items[i], after=a_items[i])
+                      items=[PreviewItem(id=i, name=it.name, enc_name=it.enc_name if it.hidden else None,
+                                         before=b_items[i], after=a_items[i])
                              for i, it in items.items()])
 
 
