@@ -93,7 +93,7 @@ def test_cipher_note_and_photo_limits(c):
     hu = auth(a, onboard(c, a))
     r = c.post(f"{API}/transactions", headers=hu, json={"type": "expense", "amt": 100, "date": "2026-12-02",
                "acc": acc["id"], "hidden": True, "enc_note": "A" * 5_000_000})
-    assert r.status_code == 422
+    assert r.status_code in (413, 422)   # 413: over the 2 MB body limit (3rd break test)
     t = c.post(f"{API}/transactions", headers=h, json={"type": "expense", "amt": 100, "date": "2026-12-02", "acc": acc["id"]}).json()
     assert c.put(f"{API}/transactions/{t['id']}/photo", headers=h, json={"data": "!!!notbase64", "mime": "image/jpeg"}).status_code == 422
     assert c.put(f"{API}/transactions/{t['id']}/photo", headers=h, json={"data": "/9j/4AAQ", "mime": "image/jpeg"}).status_code == 200

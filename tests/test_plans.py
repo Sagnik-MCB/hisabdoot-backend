@@ -89,7 +89,7 @@ def test_money_correction_needs_approval(client):
     p = make_plan(client, h, mk, [{"name": "Food", "E": 300000}], M=1000000)
     assert p["approved_es"] == 700000
     # decision 07 Dec 2026: any amount, the accounts need not match
-    r = client.patch(f"{API}/plans/{mk}", headers=h, json={"M": -1})
+    r = client.patch(f"{API}/plans/{mk}", headers=h, json={"M": "1"})   # negative is allowed (3rd break test)
     assert r.status_code == 422 and r.json()["detail"] == "invalid_money"
     p = client.patch(f"{API}/plans/{mk}", headers=h, json={"M": 1200000}).json()
     assert p["approved_es"] == 700000 and p["M0"] == 1000000 and p["pending_delta"] == 200000

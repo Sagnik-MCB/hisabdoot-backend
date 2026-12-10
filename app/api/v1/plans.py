@@ -351,7 +351,7 @@ def update_plan(mk: str, body: dict, db: Session = Depends(get_db),
     if plan.closed_date:
         raise ApiError(409, "month_closed")
     if "M" in body:
-        if type(body["M"]) is not int or not 0 <= body["M"] <= MAX_BALANCE:
+        if type(body["M"]) is not int or not -MAX_BALANCE <= body["M"] <= MAX_BALANCE:
             raise ApiError(422, "invalid_money")
         # Decision 07 Dec 2026: money in hand can be edited to any amount on the Plan screen;
         # only a new plan must match the accounts (decision 05 Dec 2026)

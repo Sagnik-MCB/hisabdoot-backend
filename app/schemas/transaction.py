@@ -34,15 +34,25 @@ def _check_time(v: Optional[str]) -> Optional[str]:
     return v
 
 
+MAX_TAGS_IN = 200
+
+
 def _clean_tags(v: Optional[List[str]]) -> Optional[List[str]]:
     if v is None:
         return v
+    # 3rd break test 10 Dec 2026: 20,000 tags took 37 s (quadratic). Now one pass that stops at 20.
+    if len(v) > MAX_TAGS_IN:
+        raise ValueError("too many tags")
     out: List[str] = []
+    seen = set()
     for t in v:
         t = (t or "").strip()[:30]
-        if t and t.lower() not in (x.lower() for x in out):
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
             out.append(t)
-    return out[:20]
+            if len(out) == 20:
+                break
+    return out
 
 
 class TransactionCreate(BaseModel):

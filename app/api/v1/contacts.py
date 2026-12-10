@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.errors import ApiError
-from app.core.scope import get_owned, q
+from app.core.scope import get_owned, lock_user, q, too_many
 from app.core.security import new_id
 from app.models.contact import Contact, ShareHistory
 from app.models.user import User
@@ -16,6 +16,8 @@ from app.services.calc import today_str
 from app.services.phone import normalize_phone, same_number
 
 router = APIRouter(prefix="/contacts", tags=["contacts"])
+
+MAX_CONTACTS = 2000   # 3rd break test 10 Dec 2026
 
 
 def _phone(raw: str) -> str:
@@ -51,6 +53,8 @@ def list_contacts(search: Optional[str] = Query(None, max_length=80), db: Sessio
 def create_contact(body: ContactCreate, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     phone = _phone(body.phone)
+    lock_user(db, user)
+    too_many(db, Contact, user, MAX_CONTACTS)
     if _find_by_phone(db, user, phone):
         raise ApiError(409, "duplicate_contact")
     c = Contact(id=new_id(), user_id=user.id, name=body.name, phone=phone)
@@ -61,6 +65,7 @@ def create_contact(body: ContactCreate, db: Session = Depends(get_db),
 @router.put("/{cid}", response_model=ContactOut)
 def update_contact(cid: str, body: ContactUpdate, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
+    lock_user(db, user)
     c = get_owned(db, Contact, cid, user)
     if body.phone is not None:
         phone = _phone(body.phone)
@@ -97,8 +102,10 @@ def share(body: ShareIn, db: Session = Depends(get_db), user: User = Depends(get
         if not body.phone:
             raise ApiError(422, "invalid_phone")
         phone = _phone(body.phone)
+        lock_user(db, user)
         c = _find_by_phone(db, user, phone)
         if not c:
+            too_many(db, Contact, user, MAX_CONTACTS)
             c = Contact(id=new_id(), user_id=user.id, name=body.name or phone, phone=phone)
             db.add(c); db.flush()
     return _record(db, user, c, body.period, body.pages)

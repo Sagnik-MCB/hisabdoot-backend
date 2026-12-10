@@ -516,6 +516,7 @@ def pending_list(db: Session, user_id: str, mk: str, today: Optional[str] = None
 
         out.append({"key": key, "amt": amt, "cause": cause, "item": label,
                     "hidden": hidden, "date": event_date})
+    out.sort(key=lambda x: (x["date"], x["key"]))   # 3rd break test: was set order (random)
     return out
 
 

@@ -1,3 +1,4 @@
+from datetime import date as _dt
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends
@@ -6,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import ensure_strong_unlock, ensure_unlocked, get_current_user, unlock_state, unlock_method
 from app.core.errors import ApiError
-from app.core.scope import check_refs, get_owned, q
+from app.core.scope import check_refs, get_owned, lock_user, q
 from app.core.security import new_id
 from app.models.recurring import RecurringEntry
 from app.models.user import User
@@ -32,21 +33,33 @@ def _usable(r: RecurringEntry) -> bool:
         return False
 
 
+def _date_at(r: RecurringEntry, k: int) -> str:
+    unit, step = FREQ_STEP.get(r.freq, ("m", 1))
+    if unit == "d":
+        return add_days(r.start, k * step)
+    mk = add_month(mk_of(r.start), k * step)
+    return f"{mk}-{min(int(r.start[8:10]), days_in(mk)):02d}"
+
+
+def _first_k_after(r: RecurringEntry, d: str) -> int:
+    """The first k whose date is after d. 3rd break test 10 Dec 2026: counting from the start
+    every time made an entry started in 2000 walk 9,000+ dates on every call."""
+    if not d or d < r.start:
+        return 0
+    unit, step = FREQ_STEP.get(r.freq, ("m", 1))
+    if unit == "d":
+        return (_dt.fromisoformat(d) - _dt.fromisoformat(r.start)).days // step + 1
+    diff = (int(d[:4]) - int(r.start[:4])) * 12 + int(d[5:7]) - int(r.start[5:7])
+    k = max(0, diff // step - 1)
+    while _date_at(r, k) <= d:
+        k += 1
+    return k
+
+
 def next_due(r: RecurringEntry) -> Optional[str]:
     if not _usable(r):
         return None
-    unit, step = FREQ_STEP.get(r.freq, ("m", 1))
-    k = 0
-    d = r.start
-    while d <= (r.last or "") or d < today_str():
-        k += 1
-        if unit == "d":
-            d = add_days(r.start, k * step)
-        else:
-            mk = add_month(mk_of(r.start), k * step)
-            day = min(int(r.start[8:10]), days_in(mk))
-            d = f"{mk}-{day:02d}"
-    return d
+    return _date_at(r, _first_k_after(r, max(r.last or "", add_days(today_str(), -1))))
 
 
 def _out(r: RecurringEntry) -> RecurringOut:
@@ -119,14 +132,26 @@ def delete_recurring(rec_id: str, db: Session = Depends(get_db),
     db.delete(r); db.commit()
 
 
+MAX_POST = 3000   # entries per call; the next call goes on from there
+
+
 @router.post("/post-due")
 def post_due_entries(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Post all of this user's due recurring entries up to today."""
     from app.models.transaction import Transaction
 
+    # 3rd break test 10 Dec 2026: 8 calls at once posted every entry 8 times. One call at a
+    # time per user; the next one sees what this one posted.
+    lock_user(db, user)
     td = today_str()
     posted = []
     months = {mk_of(td)}
+    plans = {}
+
+    def plan_of(mk: str):
+        if mk not in plans:
+            plans[mk] = get_plan(db, user.id, mk)
+        return plans[mk]
 
     def post(r: RecurringEntry, d: str, plan) -> None:
         item_id = None
@@ -145,7 +170,10 @@ def post_due_entries(db: Session = Depends(get_db), user: User = Depends(get_cur
         posted.append(r.name)
         months.add(mk_of(d))
 
+    full = False
     for r in q(db, RecurringEntry, user).filter(RecurringEntry.active == True).all():  # noqa: E712
+        if full:
+            break
         if not _usable(r):
             continue
         # 2nd break test 09 Dec 2026: a past month that never got a plan stopped every later
@@ -153,26 +181,20 @@ def post_due_entries(db: Session = Depends(get_db), user: User = Depends(get_cur
         # while later months go on as usual.
         waiting = []
         for d in [x for x in (r.skipped or "").split(",") if x]:
-            plan = get_plan(db, user.id, mk_of(d))
-            if plan:
+            plan = plan_of(mk_of(d))
+            if plan and len(posted) < MAX_POST:
                 post(r, d, plan)
             else:
                 waiting.append(d)
-        unit, step = FREQ_STEP.get(r.freq, ("m", 1))
-        k = 0
+        k = _first_k_after(r, r.last or "")
         while True:
-            if unit == "d":
-                d = add_days(r.start, k * step)
-            else:
-                mk = add_month(mk_of(r.start), k * step)
-                day = min(int(r.start[8:10]), days_in(mk))
-                d = f"{mk}-{day:02d}"
+            if len(posted) >= MAX_POST:
+                full = True
+                break
+            d = _date_at(r, k)
             if d > td:
                 break
-            if d <= (r.last or ""):
-                k += 1
-                continue
-            plan = get_plan(db, user.id, mk_of(d))
+            plan = plan_of(mk_of(d))
             if plan:
                 post(r, d, plan)
             elif mk_of(d) < mk_of(td):

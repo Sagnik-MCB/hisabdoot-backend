@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.errors import ApiError
-from app.core.scope import get_owned, q
+from app.core.scope import get_owned, lock_user, q, too_many
 from app.core.security import new_id
 from app.models.category import Category, Subcategory
 from app.models.recurring import RecurringEntry
@@ -24,6 +24,10 @@ from app.schemas.category import (CategoryCreate, CategoryOut, CategoryUpdate,
 from app.services.calc import hidden_item_ids
 
 router = APIRouter(prefix="/categories", tags=["categories"])
+
+# 3rd break test 10 Dec 2026: no list grows without end
+MAX_CATEGORIES = 200      # income + expense
+MAX_SUBS = 100            # per category
 
 
 # ── usage ─────────────────────────────────────────────────────────────────────
@@ -90,6 +94,8 @@ def list_categories(db: Session = Depends(get_db), user: User = Depends(get_curr
 @router.post("", response_model=CategoryOut, status_code=201)
 def create_category(body: CategoryCreate, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):
+    lock_user(db, user)
+    too_many(db, Category, user, MAX_CATEGORIES)
     if _name_taken(db, user, body.kind, body.name):
         raise ApiError(409, "category_name_taken")
     n = q(db, Category, user).filter(Category.kind == body.kind).count()
@@ -103,6 +109,7 @@ def create_category(body: CategoryCreate, db: Session = Depends(get_db),
 @router.patch("/{cat_id}", response_model=CategoryOut)
 def update_category(cat_id: str, body: CategoryUpdate, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):
+    lock_user(db, user)
     c = get_owned(db, Category, cat_id, user)
     u = Usage(db, user)
     data = body.model_dump(exclude_none=True)
@@ -135,7 +142,9 @@ def delete_category(cat_id: str, db: Session = Depends(get_db),
 @router.post("/{cat_id}/subs", response_model=SubcategoryOut, status_code=201)
 def create_subcategory(cat_id: str, body: SubcategoryCreate, db: Session = Depends(get_db),
                        user: User = Depends(get_current_user)):
+    lock_user(db, user)
     c = get_owned(db, Category, cat_id, user)
+    too_many(db, Subcategory, user, MAX_SUBS, Subcategory.category_id == c.id)
     if _sub_name_taken(db, user, c.id, body.name):
         raise ApiError(409, "subcategory_name_taken")
     s = Subcategory(id=new_id(), user_id=user.id, category_id=c.id, name=body.name,
@@ -156,6 +165,7 @@ def _owned_sub(db: Session, user: User, cat_id: str, sub_id: str) -> Subcategory
 @router.patch("/{cat_id}/subs/{sub_id}", response_model=SubcategoryOut)
 def update_subcategory(cat_id: str, sub_id: str, body: SubcategoryUpdate,
                        db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    lock_user(db, user)
     s = _owned_sub(db, user, cat_id, sub_id)
     if body.name and _sub_name_taken(db, user, cat_id, body.name, exclude=s.id):
         raise ApiError(409, "subcategory_name_taken")
