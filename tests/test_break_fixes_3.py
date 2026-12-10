@@ -167,3 +167,17 @@ def test_pending_list_by_date(c):
     if p.status_code == 200:
         ds = [x["date"] for x in p.json()]
         assert ds == sorted(ds)
+
+
+def test_entry_of_hidden_item_says_so(c):
+    from tests.conftest import onboard
+    a = register(c, email="ih@hisab.dev"); h = auth(a); hu = auth(a, onboard(c, a))
+    acc = c.get(f"{API}/accounts", headers=h).json()[0]["id"]
+    p = make_plan(c, h, items=[{"name": "Gift", "E": 1000, "type": "occasional"}])
+    it = p["items"][0]["id"]
+    t = c.post(f"{API}/transactions", headers=h, json={"type": "expense", "amt": 100, "date": today_str(), "acc": acc, "item_id": it}).json()
+    assert t["item_hidden"] is False
+    assert c.put(f"{API}/plans/{today_str()[:7]}/items/{it}", headers=hu, json={"hidden": True, "enc_name": "x"}).status_code == 200
+    rows = c.get(f"{API}/transactions?inc_hidden=true", headers=hu).json()
+    assert [r["item_hidden"] for r in rows if r["id"] == t["id"]] == [True]
+    assert all(r["id"] != t["id"] for r in c.get(f"{API}/transactions", headers=h).json())

@@ -163,8 +163,11 @@ def list_transactions(
 
 
 def _with_photo_flags(db: Session, user: User, txns: list) -> list:
-    """HIS-79: has_photo for a page of entries in one query."""
+    """HIS-79: has_photo for a page of entries in one query; also item_hidden (HD-05)."""
     if txns:
+        hid = hidden_item_ids(db, user.id)
+        for t in txns:
+            t.item_hidden = bool(t.item_id and t.item_id in hid)
         ids = [t.id for t in txns]
         have = set()
         for i in range(0, len(ids), 500):
