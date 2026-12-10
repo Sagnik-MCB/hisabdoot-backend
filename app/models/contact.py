@@ -25,5 +25,8 @@ class ShareHistory(Base):
     date = Column(String, nullable=False)       # YYYY-MM-DD
     period = Column(String, nullable=False)     # human label "Nov 2026"
     pages = Column(Integer, default=6)
+    # Checklist run 10 Dec 2026: orders shares made on the same day (newest first). ISO UTC
+    # datetime; empty on rows saved before migration 0010.
+    created_at = Column(String, nullable=True)
 
     contact = relationship("Contact", back_populates="history")

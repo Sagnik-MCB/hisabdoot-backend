@@ -167,3 +167,42 @@ def test_pending_list_by_date(c):
     if p.status_code == 200:
         ds = [x["date"] for x in p.json()]
         assert ds == sorted(ds)
+
+
+def test_entry_of_hidden_item_says_so(c):
+    from tests.conftest import onboard
+    a = register(c, email="ih@hisab.dev"); h = auth(a); hu = auth(a, onboard(c, a))
+    acc = c.get(f"{API}/accounts", headers=h).json()[0]["id"]
+    p = make_plan(c, h, items=[{"name": "Gift", "E": 1000, "type": "occasional"}])
+    it = p["items"][0]["id"]
+    t = c.post(f"{API}/transactions", headers=h, json={"type": "expense", "amt": 100, "date": today_str(), "acc": acc, "item_id": it}).json()
+    assert t["item_hidden"] is False
+    assert c.put(f"{API}/plans/{today_str()[:7]}/items/{it}", headers=hu, json={"hidden": True, "enc_name": "x"}).status_code == 200
+    rows = c.get(f"{API}/transactions?inc_hidden=true", headers=hu).json()
+    assert [r["item_hidden"] for r in rows if r["id"] == t["id"]] == [True]
+    assert all(r["id"] != t["id"] for r in c.get(f"{API}/transactions", headers=h).json())
+
+
+def test_same_day_shares_newest_first(c):
+    a = register(c, email="shr@hisab.dev"); h = auth(a)
+    for pages in (2, 6, 3):
+        r = c.post(f"{API}/contacts/share", headers=h, json={"name": "Ravi", "phone": "9876543210", "period": "Dec 2026", "pages": pages})
+        assert r.status_code == 200, r.text
+    hist = r.json()["history"]
+    assert [x["pages"] for x in hist] == [3, 6, 2]
+    assert [x["pages"] for x in c.get(f"{API}/contacts", headers=h).json()[0]["history"]] == [3, 6, 2]
+
+
+def test_preview_counts_a_hidden_item_only_while_shown(c):
+    from tests.conftest import onboard
+    a = register(c, email="pvh@hisab.dev"); h = auth(a); hu = auth(a, onboard(c, a))
+    acc = c.get(f"{API}/accounts", headers=h).json()[0]["id"]
+    p = make_plan(c, h, items=[{"name": "Gift", "E": 5000, "type": "occasional"}])
+    it = p["items"][0]["id"]
+    assert c.put(f"{API}/plans/{today_str()[:7]}/items/{it}", headers=hu,
+                 json={"hidden": True, "name": "Hidden item", "enc_name": "Y2lwaGVy"}).status_code == 200
+    body = {"type": "expense", "amt": 100, "date": today_str(), "acc": acc, "item_id": it}
+    assert c.post(f"{API}/transactions/preview", headers=h, json=body).json()["items"] == []
+    items = c.post(f"{API}/transactions/preview", headers=hu, json=body).json()["items"]
+    assert len(items) == 1 and items[0]["enc_name"] == "Y2lwaGVy"
+    assert items[0]["before"]["remaining"] - items[0]["after"]["remaining"] == 100

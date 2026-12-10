@@ -1,4 +1,5 @@
 import re
+from datetime import datetime, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Query
@@ -33,7 +34,8 @@ def _find_by_phone(db: Session, user: User, phone: str, skip: Optional[str] = No
 
 def _out(c: Contact) -> ContactOut:
     out = ContactOut.model_validate(c)
-    out.history.sort(key=lambda h: h.date, reverse=True)       # newest first
+    # newest first; created_at orders shares made on the same day
+    out.history.sort(key=lambda h: (h.date, h.created_at or ""), reverse=True)
     return out
 
 
@@ -87,7 +89,8 @@ def delete_contact(cid: str, db: Session = Depends(get_db), user: User = Depends
 
 def _record(db: Session, user: User, c: Contact, period: str, pages: int) -> ContactOut:
     db.add(ShareHistory(id=new_id(), user_id=user.id, contact_id=c.id,
-                        date=today_str(), period=period, pages=pages))
+                        date=today_str(), period=period, pages=pages,
+                        created_at=datetime.now(timezone.utc).isoformat(timespec="microseconds")))
     db.commit(); db.refresh(c)
     return _out(c)
 

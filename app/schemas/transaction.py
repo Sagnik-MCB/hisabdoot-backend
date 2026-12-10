@@ -124,6 +124,9 @@ class TransactionOut(BaseModel):
     enc_note: Optional[str] = None
     enc_photo: Optional[str] = None
     has_photo: bool = False   # HIS-79: fetch it from GET /transactions/{id}/photo
+    # Checklist run 10 Dec 2026: the entry is hidden because its plan item is (HD-05); the app
+    # shows the Hidden tag for it too
+    item_hidden: bool = False
     # HIS-38: alerts raised by this save, e.g. [{"item_id": "...", "level": "Critical"}]
     new_alerts: List[dict] = []
 
@@ -162,6 +165,7 @@ class PreviewSide(BaseModel):
 class PreviewItem(BaseModel):
     id: str
     name: str
+    enc_name: Optional[str] = None
     before: dict
     after: dict
 
