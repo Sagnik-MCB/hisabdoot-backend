@@ -3,7 +3,9 @@ app can always show the plans and accept a purchase."""
 import base64
 import json
 
-from fastapi import APIRouter, Depends, Query, Request
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -23,7 +25,12 @@ class VerifyIn(BaseModel):
 
 
 @router.get("/status")
-def get_status(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def get_status(db: Session = Depends(get_db), user: User = Depends(get_current_user),
+               x_device: Optional[str] = Header(None, max_length=128)):
+    # Phones already signed in before 13 Dec send their id here, so they are remembered too.
+    if x_device:
+        billing.claim_trial(db, user, x_device)
+        db.commit()
     return billing.status(db, user)
 
 

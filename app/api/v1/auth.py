@@ -13,6 +13,7 @@ from app.core.security import (create_access_token, dummy_verify, hash_password,
                                verify_secret)
 from app.models.user import LoginAttempt, RefreshToken, User
 from app.schemas.auth import AuthOut, LoginIn, RefreshIn, RegisterIn, TokenPair, UserOut
+from app.services import billing
 from app.services.seed import claim_legacy, ensure_settings, lock_registration, seed_user_defaults
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -62,6 +63,7 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
         ensure_settings(db, user.id)
     else:
         seed_user_defaults(db, user.id)
+    billing.claim_trial(db, user, body.device_id)
     try:
         return _auth_out(db, user)
     except IntegrityError:
@@ -103,6 +105,7 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
 
     if att:
         db.delete(att)
+    billing.claim_trial(db, user, body.device_id)
     return _auth_out(db, user)
 
 
