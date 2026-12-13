@@ -11,7 +11,7 @@ from app.models.plan import MonthlyPlan
 from app.schemas.report import ReportPeriod, ReportData, ChartRow
 from app.services.calc import (
     mk_of, today_str, days_in, add_days, add_month,
-    REVEAL_KEY, approved_es, get_plan, hidden_item_ids, round_half_up,
+    REVEAL_KEY, shown, approved_es, get_plan, hidden_item_ids, round_half_up,
     MONTHS, d_label, m_label, spent,
 )
 from fractions import Fraction
@@ -105,8 +105,8 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
     f_tag = (period.tag or "").lower()
 
     def keep(t) -> bool:
-        if not inc_hidden and is_hidden(t):
-            return False
+        if is_hidden(t) and not (inc_hidden and shown(db, t.id, t.item_id)):
+            return False   # 13 Dec 2026: only the hidden things the user picked
         if period.cat and t.cat != period.cat:
             return False
         if period.acc and t.acc != period.acc and t.to_acc != period.acc:
@@ -201,15 +201,16 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
                               f"{months_range[-1]}-{days_in(months_range[-1]):02d}")
         act_of: Dict[str, int] = {}
         for t in m_rows:
-            if t.type == "expense" and t.item_id:
-                act_of[t.item_id] = act_of.get(t.item_id, 0) + t.amt
+            if t.type in ("expense", "income") and t.item_id:
+                # income received for an item counts against its spending (decision 13 Dec 2026)
+                act_of[t.item_id] = act_of.get(t.item_id, 0) + (-t.amt if t.type == "income" else t.amt)
     filtered = bool(period.cat or period.acc or period.tag)
     for mk_ in months_range:
         plan = get_plan(db, user_id, mk_)
         if not plan:
             continue
         for it in plan.items:
-            if it.removed or (it.hidden and not inc_hidden):
+            if it.removed or (it.hidden and not (inc_hidden and shown(db, item_id=it.id))):
                 continue
             act = act_of.get(it.id, 0)
             if filtered and not act:
@@ -235,7 +236,7 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
             continue
         items = {it.id: it for it in plan.items}
         for er in plan.exceeded:
-            if not inc_hidden and er.hidden:
+            if er.hidden and not (inc_hidden and shown(db, item_id=er.item_id)):
                 continue
             it = items.get(er.item_id)
             now = max(0, spent(db, user_id, mk_, er.item_id) - it.E) if it else er.over

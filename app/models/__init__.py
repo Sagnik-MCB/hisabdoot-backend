@@ -1,4 +1,4 @@
-from .user import User, RefreshToken, LoginAttempt
+from .user import User, RefreshToken, LoginAttempt, Subscription
 from .account import Account
 from .category import Category, Subcategory
 from .transaction import Transaction, TransactionTrash, EntryPhoto
@@ -14,7 +14,7 @@ OWNED_MODELS = [
 ]
 
 __all__ = [
-    "User", "RefreshToken", "LoginAttempt",
+    "User", "RefreshToken", "LoginAttempt", "Subscription",
     "Account", "Category", "Subcategory", "Transaction", "TransactionTrash", "EntryPhoto",
     "MonthlyPlan", "PlanItem", "PlanChange", "ExceededRecord", "Alert",
     "RecurringEntry", "Contact", "ShareHistory", "AppSettings", "OWNED_MODELS",

@@ -85,13 +85,40 @@ def ensure_unlocked(unlocked: bool) -> None:
         raise ApiError(403, "unlock_required")
 
 
+def parse_reveal(x_reveal: Optional[str]):
+    """X-Reveal (13 Dec 2026): "all" or absent = every hidden thing; otherwise a comma list
+    of i:<item id> and t:<entry id>, the hidden items and entries the user picked to show."""
+    v = (x_reveal or "").strip()
+    if not v or v == "all":
+        return None
+    items, txns = set(), set()
+    for part in v.split(",")[:2000]:
+        part = part.strip()
+        if part.startswith("i:") and len(part) > 2:
+            items.add(part[2:])
+        elif part.startswith("t:") and len(part) > 2:
+            txns.add(part[2:])
+    return (frozenset(items), frozenset(txns))
+
+
 def reveal_hidden(request: Request, x_unlock: Optional[str] = Header(None, alias="X-Unlock"),
+                  x_reveal: Optional[str] = Header(None, alias="X-Reveal"),
                   user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> None:
     """Decision 07 Dec 2026: while hidden data is shown (the app sends X-Unlock only then),
     reads work every figure out as if nothing was ever hidden. Writes never do, so saved
-    records (alerts, approved changes, closed months) stay as they are."""
-    from app.services.calc import REVEAL_KEY
+    records (alerts, approved changes, closed months) stay as they are. 13 Dec 2026: only
+    what X-Reveal names counts as shown."""
+    from app.services.calc import REVEAL_KEY, SEL_KEY
+    db.info[SEL_KEY] = parse_reveal(x_reveal)   # also read by a report that includes hidden
     if request.method != "GET" and not request.url.path.endswith("/transactions/preview"):
         return
     if unlock_state(x_unlock, user, db):
         db.info[REVEAL_KEY] = True
+
+
+def require_active_subscription(user: User = Depends(get_current_user),
+                                db: Session = Depends(get_db)) -> None:
+    """13 Dec 2026: after the free first month every data route needs an active plan."""
+    from app.services.billing import has_access
+    if not has_access(db, user):
+        raise ApiError(402, "subscription_required")

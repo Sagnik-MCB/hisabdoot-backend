@@ -81,7 +81,8 @@ def list_recurring(inc_hidden: bool = False, db: Session = Depends(get_db),
     if inc_hidden:
         ensure_unlocked(unlocked)
     qq = q(db, RecurringEntry, user)
-    if not inc_hidden:
+    from app.services.calc import reveal_sel
+    if not inc_hidden or reveal_sel(db) is not None:   # hidden repeats show with "Show all" only
         qq = qq.filter(RecurringEntry.hidden == False)  # noqa: E712
     return [_out(r) for r in qq.all()]
 

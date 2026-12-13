@@ -21,7 +21,7 @@ from app.models.user import User
 from app.schemas.transaction import (PHOTO_MAX_B64, PHOTO_MIMES, PhotoIn, PhotoOut, PreviewIn, PreviewItem,
                                      PreviewOut, PreviewSide, TransactionCreate,
                                      TransactionOut, TransactionUpdate)
-from app.services.calc import (forecast_es, formula_es, get_plan, hid, hidden_item_ids, is_hidden, item_stats,
+from app.services.calc import (forecast_es, formula_es, get_plan, hid_item, hidden_item_ids, reveal_sel, is_hidden, item_stats,
                                mk_of, require_plan,
                                run_checks, today_str)
 
@@ -52,8 +52,8 @@ def _normalise(db: Session, user: User, row: dict) -> dict:
         forced.update(cat=None, sub=None, item_id=None, oneoff=False)
     else:
         forced["to_acc"] = None
-        if row["type"] == "income":
-            forced["item_id"] = None
+        # Income may be linked to an estimate item too (decision 13 Dec 2026): it counts
+        # against that item's spending, like a refund.
     final = {**row, **forced}
     check_refs(db, user, **{k: final.get(k) for k in REF_FIELDS})
     if final.get("sub"):
@@ -127,11 +127,19 @@ def list_transactions(
         qq = qq.filter(Transaction.amt >= min_amt)
     if max_amt is not None:
         qq = qq.filter(Transaction.amt <= max_amt)
-    if not inc_hidden:
-        qq = qq.filter(Transaction.hidden == False)  # noqa: E712
+    sel = reveal_sel(db)
+    if not inc_hidden or sel is not None:
         hid = hidden_item_ids(db, user.id)  # HD-05: entries of a hidden plan item are hidden too
+        visible = Transaction.hidden == False  # noqa: E712
         if hid:
-            qq = qq.filter(or_(Transaction.item_id.is_(None), Transaction.item_id.notin_(hid)))
+            visible = visible & or_(Transaction.item_id.is_(None), Transaction.item_id.notin_(hid))
+        if inc_hidden:
+            # 13 Dec 2026: only the hidden entries the user picked, or those of a picked item
+            picked = [c for c in (Transaction.id.in_(sel[1]) if sel[1] else None,
+                                  Transaction.item_id.in_(sel[0]) if sel[0] else None) if c is not None]
+            if picked:
+                visible = or_(visible, *picked)
+        qq = qq.filter(visible)
     qq = qq.order_by(Transaction.date.desc(), Transaction.time.desc(), Transaction.id)
     if not (text and text.strip()) and not (tag and tag.strip()):
         # HIS-97: count and page in SQL; no need to load 20,000 rows for one screen
@@ -238,7 +246,7 @@ def preview_transaction(body: PreviewIn, db: Session = Depends(get_db),
     item_ids = [i for i in {data.get("item_id"), old.item_id if old else None} if i]
     # Checklist run 10 Dec 2026: while hidden data is shown, a hidden item is previewed too
     # (figures as if never hidden); its name goes out encrypted for the phone to open.
-    items = {it.id: it for it in plan.items if it.id in item_ids and not it.removed and not hid(db, it.hidden)}
+    items = {it.id: it for it in plan.items if it.id in item_ids and not it.removed and not hid_item(db, it)}
 
     def side():
         return (PreviewSide(formula_es=formula_es(db, user.id, mk), forecast_es=forecast_es(db, user.id, mk)),
