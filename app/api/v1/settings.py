@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings as cfg
 from app.core.database import get_db
-from app.core.deps import (ensure_strong_unlock, get_current_user, require_strong_unlock,
+from app.core.deps import (ensure_strong_unlock, get_current_user, require_strong_unlock, require_unlocked,
                            unlock_method)
 from app.core.errors import ApiError
 from app.core.security import (create_unlock_token, hash_secret, new_id, new_recovery_key,
@@ -383,3 +383,35 @@ def delete_bio(db: Session = Depends(get_db), s: AppSettings = Depends(_settings
     s.bio_hash = None
     db.commit()
     return Response(status_code=204)
+
+
+@router.get("/hidden-index", dependencies=[Depends(require_unlocked)])
+def hidden_index(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """13 Dec 2026: everything hidden, for the phone's "which hidden things to show" picker.
+    Names and notes go out encrypted; the phone opens them with the data key. Entries of a
+    hidden item come with the item, so only the other hidden entries are listed one by one."""
+    from app.models.plan import MonthlyPlan, PlanItem
+    rows = (db.query(PlanItem, MonthlyPlan.month_key)
+            .join(MonthlyPlan, PlanItem.plan_id == MonthlyPlan.id)
+            .filter(MonthlyPlan.user_id == user.id, PlanItem.hidden == True,  # noqa: E712
+                    PlanItem.removed == False)  # noqa: E712
+            .order_by(MonthlyPlan.month_key.desc()).all())
+    ids = [it.id for it, _ in rows]
+    n_of: Dict[str, int] = {}
+    if ids:
+        for item_id, n in (db.query(Transaction.item_id, func.count(Transaction.id))
+                           .filter(Transaction.user_id == user.id, Transaction.item_id.in_(ids))
+                           .group_by(Transaction.item_id).all()):
+            n_of[item_id] = n
+    hid = set(ids) | hidden_item_ids(db, user.id)
+    loose = (db.query(Transaction).filter(Transaction.user_id == user.id,
+                                          Transaction.hidden == True)  # noqa: E712
+             .order_by(Transaction.date.desc(), Transaction.time.desc()).limit(500).all())
+    return {
+        "items": [{"id": it.id, "month_key": mk, "name": None if it.enc_name else it.name,
+                   "enc_name": it.enc_name, "E": it.E, "entries": n_of.get(it.id, 0)}
+                  for it, mk in rows],
+        "entries": [{"id": t.id, "date": t.date, "type": t.type, "amt": t.amt, "cat": t.cat,
+                     "note": None if t.enc_note else t.note, "enc_note": t.enc_note}
+                    for t in loose if not (t.item_id and t.item_id in hid)],
+    }

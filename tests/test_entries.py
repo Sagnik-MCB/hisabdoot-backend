@@ -65,7 +65,9 @@ def test_item_must_be_in_the_entry_month(client):
     assert r.status_code == 422 and r.json()["detail"] == "item_not_in_month"
     assert _tx(client, h, acc=accs["Cash"], item_id=item).status_code == 201
     inc = _tx(client, h, acc=accs["Cash"], type="income", item_id=item).json()
-    assert inc["item_id"] is None   # income is never linked to an estimate item
+    assert inc["item_id"] == item   # income may be linked to an item (decision 13 Dec 2026)
+    r = _tx(client, h, acc=accs["Cash"], type="income", item_id=item, date=f"{prev}-10")
+    assert r.status_code == 422 and r.json()["detail"] == "item_not_in_month"
 
 
 def test_backdate_into_closed_month(client):

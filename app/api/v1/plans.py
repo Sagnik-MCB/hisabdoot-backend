@@ -19,7 +19,8 @@ from app.schemas.plan import (MAX_BALANCE, MONTH_RE, AlertOut, AlertReadRequest,
                               PlanItemUpdate)
 from app.services.calc import (approve, lock_plan, approved_es, forecast_es, formula_es, get_plan,
                                hidden_keys, item_stats, mk_of, pending_list, plan_month_balance,
-                               refresh_closed, run_checks, spent, start_es, today_str)
+                               item_has_entries, pending_picked, refresh_closed, run_checks,
+                               shown, spent, start_es, today_str, unrevealed)
 
 
 def _valid_month(request: Request) -> None:
@@ -60,9 +61,13 @@ def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -
     """Hidden items/changes/alerts/records are omitted unless unlocked (HD-04). No ES figure
     and no count includes anything hidden (HIS-43/46, decision 06 Dec 2026)."""
     mk = plan.month_key
-    vis = lambda hidden: show_hidden or not hidden  # noqa: E731
+    # 13 Dec 2026: with hidden data shown, only the hidden things the user picked appear.
+    vis = lambda hidden, picked=True: not hidden or (show_hidden and picked)  # noqa: E731
     hidden_ids = {it.id for it in plan.items if it.hidden}
     hk = hidden_keys(db, plan)
+    with unrevealed(db):
+        raw_hk = hidden_keys(db, plan)
+    pick_i = lambda item_id: shown(db, item_id=item_id)  # noqa: E731
     items = {it.id: it for it in plan.items}
     pending = pending_list(db, user_id, mk)
     pend_amt = {p["key"]: p["amt"] for p in pending}
@@ -76,20 +81,20 @@ def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -
         closed_start_es=plan.closed_start_es, closed_end_es=plan.closed_end_es,
         closed_estimates=plan.closed_estimates, closed_actual=plan.closed_actual,
         items=[_item_out(db, user_id, mk, it) for it in plan.items
-               if not it.removed and vis(it.hidden)],
+               if not it.removed and vis(it.hidden, pick_i(it.id))],
         changes=[PlanChangeOut(id=c.id, key=c.key, amt=c.amt, cause=c.cause,
                                item_name=c.item_name or "", hidden=bool(c.hidden),
                                date=c.date, approved_at=c.approved_at, after=c.after)
-                 for c in plan.changes if vis(c.key in hk)],
+                 for c in plan.changes if vis(c.key in raw_hk, c.key not in hk)],
         alerts=[AlertOut(id=a.id, item_id=a.item_id, level=a.level, date=a.date, read=bool(a.read),
                          item_name=items[a.item_id].name if a.item_id in items else "",
                          amt=pend_amt.get(f"i:{a.item_id}", 0) if a.level == "Exceeded" else 0)
-                for a in plan.alerts if vis(a.item_id in hidden_ids)],
+                for a in plan.alerts if vis(a.item_id in hidden_ids, pick_i(a.item_id))],
         exceeded=[ExceededRecordOut(id=e.id, item_id=e.item_id, name=e.name, date=e.date,
                                     over=e.over, before=e.before, after=e.after,
                                     hidden=bool(e.hidden), month_key=mk,
                                     now_over=(n := now_over(e.item_id)), corrected=n < e.over)
-                  for e in plan.exceeded if vis(e.hidden or e.item_id in hidden_ids)],
+                  for e in plan.exceeded if vis(e.hidden or e.item_id in hidden_ids, pick_i(e.item_id))],
         start_es=start_es(plan),
         approved_es=approved_es(plan, db),
         formula_es=formula_es(db, user_id, mk),
@@ -97,7 +102,7 @@ def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -
         pending_count=len(pending),
         pending_delta=sum(p["amt"] for p in pending),
         **_pending_days(db, user_id, mk),
-        pending=[p for p in pending if show_hidden or not p["hidden"]],
+        pending=[p for p in pending if vis(p["hidden"], pending_picked(db, user_id, p["key"]))],
     )
 
 
@@ -262,7 +267,7 @@ def remove_item(mk: str, item_id: str, db: Session = Depends(get_db),
                 user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
     plan = _owned_plan(db, user, mk)
     item = _owned_item(db, user, plan, item_id, unlocked)
-    if spent(db, user.id, mk, item_id) > 0:
+    if item_has_entries(db, user.id, mk, item_id):
         raise ApiError(400, "Cannot remove item with spending")
     item.removed = True
     db.commit()
@@ -276,7 +281,8 @@ def get_pending(mk: str, inc_hidden: bool = False, db: Session = Depends(get_db)
                 user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
     if inc_hidden:
         ensure_unlocked(unlocked)
-    return [p for p in pending_list(db, user.id, mk) if inc_hidden or not p["hidden"]]
+    return [p for p in pending_list(db, user.id, mk)
+            if not p["hidden"] or (inc_hidden and pending_picked(db, user.id, p["key"]))]
 
 
 @router.post("/{mk}/approve")

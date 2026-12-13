@@ -68,6 +68,7 @@ def round_half_up(v) -> int:
 # session and reused until anything is written: every flush, commit or rollback clears it.
 
 REVEAL_KEY = "reveal_hidden"
+SEL_KEY = "reveal_sel"   # None = everything; else (item ids, entry ids) the user chose to show
 _CACHE_KEY = "calc_cache"
 
 
@@ -89,9 +90,45 @@ def unrevealed(db: Session):
         db.info[REVEAL_KEY] = old
 
 
+def reveal_sel(db: Optional[Session]):
+    """13 Dec 2026: the hidden items and entries the user picked to show, as (item ids,
+    entry ids); None when everything is shown. Only matters while revealing."""
+    return None if db is None else db.info.get(SEL_KEY)
+
+
+def reveal_sig(db: Optional[Session]):
+    """A hashable form of what is shown, for the read cache."""
+    if not revealing(db):
+        return False
+    sel = reveal_sel(db)
+    return True if sel is None else (frozenset(sel[0]), frozenset(sel[1]))
+
+
+def shown(db: Optional[Session], txn_id: Optional[str] = None, item_id: Optional[str] = None) -> bool:
+    """Whether a hidden entry (txn_id, with its item_id) or a hidden item (item_id) is shown:
+    everything while revealing all, else only what the user picked. Picking an item shows
+    its entries too."""
+    if not revealing(db):
+        return False
+    sel = reveal_sel(db)
+    if sel is None:
+        return True
+    return bool((item_id and item_id in sel[0]) or (txn_id and txn_id in sel[1]))
+
+
 def hid(db: Optional[Session], flag) -> bool:
-    """A hidden flag as the figures see it: never hidden while revealing."""
-    return bool(flag) and not revealing(db)
+    """A hidden flag as the figures see it: never hidden while revealing everything."""
+    return bool(flag) and not (revealing(db) and reveal_sel(db) is None)
+
+
+def hid_item(db: Optional[Session], it) -> bool:
+    """An item's hidden flag as the figures see it (shown items count as never hidden)."""
+    return bool(it.hidden) and not shown(db, item_id=it.id)
+
+
+def hid_txn(db: Optional[Session], t) -> bool:
+    """An entry's own hidden flag as the figures see it."""
+    return bool(t.hidden) and not shown(db, txn_id=t.id, item_id=t.item_id)
 
 
 def _cache(db: Session) -> dict:
@@ -126,20 +163,23 @@ def balances(db: Session, user_id: str, upto: Optional[str] = None) -> Dict[str,
     nowhere (HIS-43)."""
     from app.models.account import Account
     c = _cache(db)
-    key = ("bal", user_id, upto, revealing(db))
+    key = ("bal", user_id, upto, reveal_sig(db))
     if key in c:
         return c[key]
     out = {a_id: (op or 0) for a_id, op in
            db.query(Account.id, Account.opening).filter(Account.user_id == user_id).all()}
     qq = db.query(Transaction.type, Transaction.amt, Transaction.acc, Transaction.to_acc,
-                  Transaction.item_id).filter(Transaction.user_id == user_id)
+                  Transaction.item_id, Transaction.id, Transaction.hidden
+                  ).filter(Transaction.user_id == user_id)
+    all_shown = revealing(db) and reveal_sel(db) is None
     if not revealing(db):
         qq = qq.filter(Transaction.hidden == False)  # noqa: E712
     if upto:
         qq = qq.filter(Transaction.date <= upto)
-    hid_items = set() if revealing(db) else hidden_item_ids(db, user_id)
-    for typ, amt, acc, to_acc, item_id in qq.all():
-        if item_id and item_id in hid_items:
+    hid_items = set() if all_shown else hidden_item_ids(db, user_id)
+    for typ, amt, acc, to_acc, item_id, tid, t_hidden in qq.all():
+        if not all_shown and (t_hidden or (item_id and item_id in hid_items)) \
+                and not shown(db, tid, item_id):
             continue
         if typ == "income" and acc in out:
             out[acc] += amt
@@ -203,7 +243,7 @@ def counts(t: Transaction, hidden_items: set) -> bool:
     """HIS-43 (decision 06 Dec 2026): a hidden entry, or an entry of a hidden item, counts
     nowhere: not in balances, money in hand, ES, item spending, pending changes or alerts.
     While revealing (decision 07 Dec 2026) everything counts."""
-    if revealing(object_session(t)):
+    if shown(object_session(t), t.id, t.item_id):
         return True
     return not t.hidden and not (t.item_id and t.item_id in hidden_items)
 
@@ -218,27 +258,40 @@ def is_hidden(t: Transaction, db: Session) -> bool:
 
 
 def spent_txns(db: Session, user_id: str, mk: str, item_id: str) -> List[Transaction]:
-    """Expenses on an item in a month, from the cached month rows (HIS-97).
-    HIS-43: a hidden entry is not spending; entries recorded before the plan do not count."""
+    """Entries on an item in a month, from the cached month rows (HIS-97): expenses, and
+    income received for the item (decision 13 Dec 2026), which counts against its spending
+    like a refund. Sum them with sgn(). HIS-43: a hidden entry is not spending; entries
+    recorded before the plan do not count."""
     c = _cache(db)
-    key = ("spent", user_id, mk, revealing(db))
+    key = ("spent", user_id, mk, reveal_sig(db))
     if key not in c:
         by_item: Dict[str, List[Transaction]] = {}
         for t in month_txns(db, user_id, mk):
-            if t.type == "expense" and t.item_id and not t.pre_plan and not hid(db, t.hidden):
+            if (t.type in ("expense", "income") and t.item_id and not t.pre_plan
+                    and not hid_txn(db, t)):
                 by_item.setdefault(t.item_id, []).append(t)
         c[key] = by_item
     return list(c[key].get(item_id, []))
 
 
+def sgn(t: Transaction) -> int:
+    """An entry's effect on its item's spending: an expense adds, income received for the
+    item takes away."""
+    return -t.amt if t.type == "income" else t.amt
+
+
 def spent(db: Session, user_id: str, mk: str, item_id: str) -> int:
-    return sum(t.amt for t in spent_txns(db, user_id, mk, item_id))
+    return sum(sgn(t) for t in spent_txns(db, user_id, mk, item_id))
+
+
+def item_has_entries(db: Session, user_id: str, mk: str, item_id: str) -> bool:
+    return bool(spent_txns(db, user_id, mk, item_id))
 
 
 # ── committed / targets / ES formula ─────────────────────────────────────────
 
 def commit(db: Session, user_id: str, mk: str, item: PlanItem) -> int:
-    if item.removed or hid(db, item.hidden):
+    if item.removed or hid_item(db, item):
         return 0
     x = spent(db, user_id, mk, item.id)
     return x if item.done else max(item.E, x)
@@ -253,16 +306,17 @@ def start_es(plan: MonthlyPlan, db: Session = None) -> int:
     """HIS-43: a hidden item's estimate is left out, as if it was never set."""
     db = db or object_session(plan)
     return saved_m(plan) - sum(i.plan_e or 0 for i in plan.items
-                               if not i.removed and not hid(db, i.hidden))
+                               if not i.removed and not hid_item(db, i))
 
 
 def hidden_keys(db: Optional[Session], plan: MonthlyPlan) -> set:
     """Pending/approved change keys that belong to something hidden now (HIS-43).
     Hiding takes its approved changes out of ES; unhiding brings them back. While revealing,
     nothing is hidden."""
-    if revealing(db or object_session(plan)):
+    db_ = db or object_session(plan)
+    if revealing(db_) and reveal_sel(db_) is None:
         return set()
-    keys = {f"i:{it.id}" for it in plan.items if it.hidden}
+    keys = {f"i:{it.id}" for it in plan.items if hid_item(db_, it)}
     if db is None:
         return keys | {c.key for c in plan.changes if c.hidden and c.key.startswith("t:")}
     hid_items = hidden_item_ids(db, plan.user_id)
@@ -283,6 +337,17 @@ def hidden_keys(db: Optional[Session], plan: MonthlyPlan) -> set:
     return keys
 
 
+def pending_picked(db: Session, user_id: str, key: str) -> bool:
+    """Whether a hidden pending change belongs to a hidden thing the user picked to show."""
+    if key.startswith("i:"):
+        return shown(db, item_id=key[2:])
+    if key.startswith("t:"):
+        t = db.query(Transaction).filter(Transaction.id == key[2:],
+                                         Transaction.user_id == user_id).first()
+        return shown(db, key[2:], t.item_id if t else None)
+    return True
+
+
 def approved_es(plan: MonthlyPlan, db: Session = None) -> int:
     db = db or object_session(plan)
     hk = hidden_keys(db, plan)
@@ -299,18 +364,18 @@ def targets(db: Session, user_id: str, mk: str) -> Dict[str, int]:
     if plan.M != saved_m(plan):
         out["m:plan"] = plan.M - saved_m(plan)
     for it in plan.items:
-        if hid(db, it.hidden):   # HIS-43: as if the item was never set
+        if hid_item(db, it):   # HIS-43: as if the item was never set
             continue
         out[f"i:{it.id}"] = (it.plan_e or 0) - commit(db, user_id, mk, it)
     for t in month_txns(db, user_id, mk):
         if t.pre_plan or not counts(t, hid_items):
             continue
-        if t.type == "income":
-            out[f"t:{t.id}"] = t.amt
-        elif t.type == "expense":
+        if t.type in ("income", "expense"):
+            # On a live item the entry acts through the item's i: key; otherwise it is
+            # money added (income) or an unplanned expense on its own (decision 13 Dec 2026).
             item = items.get(t.item_id) if t.item_id else None
             if not item or item.removed:
-                out[f"t:{t.id}"] = -t.amt
+                out[f"t:{t.id}"] = t.amt if t.type == "income" else -t.amt
     return out
 
 
@@ -367,9 +432,9 @@ def item_stats(db: Session, user_id: str, mk: str, item: PlanItem,
 
     E = item.E
     txns = spent_txns(db, user_id, mk, item.id)
-    X = sum(t.amt for t in txns)
-    Xn = sum(t.amt for t in txns if mk < mk_of(td) or t.date < td)
-    today_spent = sum(t.amt for t in txns if t.date == td)
+    X = sum(sgn(t) for t in txns)
+    Xn = sum(sgn(t) for t in txns if mk < mk_of(td) or t.date < td)
+    today_spent = sum(sgn(t) for t in txns if t.date == td)
     remaining = E - X
 
     limit = can = 0
@@ -380,7 +445,7 @@ def item_stats(db: Session, user_id: str, mk: str, item: PlanItem,
             # today's limit = max(0, (E - X_before_today) / (D - n)), floored (conservative)
             limit = max(0, (E - Xn) // (D - n)) if D - n > 0 else 0
             can = max(0, limit - today_spent)
-            O = sum(t.amt for t in txns if t.oneoff and t.date < td)
+            O = sum(sgn(t) for t in txns if t.oneoff and t.date < td)
             F = daily_forecast(E, D, n, X, Xn, O, mk == mk_of(td))
         else:  # fixed | occasional
             F = max(E, X)
@@ -422,7 +487,7 @@ def forecast_es(db: Session, user_id: str, mk: str, today: Optional[str] = None)
         return 0
     v = formula_es(db, user_id, mk)
     for it in plan.items:
-        if it.removed or it.done or hid(db, it.hidden):
+        if it.removed or it.done or hid_item(db, it):
             continue
         s = item_stats(db, user_id, mk, it, today)
         # Decision 06 Dec 2026: both ways. An item heading below its estimate raises the
@@ -492,6 +557,8 @@ def pending_list(db: Session, user_id: str, mk: str, today: Optional[str] = None
                     cause = "Estimate changed"
                 if it.done and x < it.E and it.done_date:
                     event_date = it.done_date
+                if lx and amt > 0 and sorted(lx, key=lambda t: t.date)[-1].type == "income":
+                    cause = "Money received for this item"
             else:
                 cause = "Reversal: item deleted"
         else:
