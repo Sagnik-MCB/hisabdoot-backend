@@ -114,3 +114,11 @@ def reveal_hidden(request: Request, x_unlock: Optional[str] = Header(None, alias
         return
     if unlock_state(x_unlock, user, db):
         db.info[REVEAL_KEY] = True
+
+
+def require_active_subscription(user: User = Depends(get_current_user),
+                                db: Session = Depends(get_db)) -> None:
+    """13 Dec 2026: after the free first month every data route needs an active plan."""
+    from app.services.billing import has_access
+    if not has_access(db, user):
+        raise ApiError(402, "subscription_required")
