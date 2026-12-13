@@ -1,9 +1,13 @@
+from typing import Optional
+
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
 class RegisterIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=256)
+    # Phone's Android ID: one free month per phone (services/billing.claim_trial)
+    device_id: Optional[str] = Field(default=None, max_length=128)
 
     @field_validator("email")
     @classmethod
@@ -14,6 +18,7 @@ class RegisterIn(BaseModel):
 class LoginIn(BaseModel):
     email: str = Field(max_length=320)
     password: str = Field(max_length=256)
+    device_id: Optional[str] = Field(default=None, max_length=128)
 
     @field_validator("email")
     @classmethod

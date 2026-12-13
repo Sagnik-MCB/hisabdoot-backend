@@ -1,11 +1,14 @@
 """Subscription state and Google Play purchase checks (13 Dec 2026).
 
-The free first month runs from registration (users.trial_ends_at). After it, the app needs a
+The free first month starts at the first register/login from a phone, once per phone
+(claim_trial; users.trial_ends_at). After it, the app needs a
 Play subscription that this server has checked with the Google Play Developer API. The phone
 never decides by itself: it sends the purchase token, the server asks Google."""
+import hashlib
+import hmac
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import httpx
@@ -15,7 +18,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.errors import ApiError
 from app.core.security import new_id
-from app.models.user import Subscription, User
+from app.models.user import TRIAL_DAYS, Subscription, TrialDevice, User
 
 SCOPE = "https://www.googleapis.com/auth/androidpublisher"
 API = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications"
@@ -44,19 +47,46 @@ def active_subscription(db: Session, user_id: str) -> Optional[Subscription]:
     return best
 
 
+def device_hash(device_id: str) -> str:
+    """HMAC of the phone's Android ID, so the ID itself is never stored."""
+    return hmac.new(settings.SECRET_KEY.encode(), device_id.strip().encode(), hashlib.sha256).hexdigest()
+
+
+def claim_trial(db: Session, user: User, device_id: Optional[str]) -> None:
+    """13 Dec 2026: one free month per phone. Called at register, login and status.
+
+    - The account's month starts here, at its first sign-in from a phone, unless that phone
+      already gave a free month to another account: then it starts already ended.
+    - The phone is remembered for the first account seen on it.
+    Without a device id (web, old app) nothing changes, so the month waits for the phone."""
+    if not device_id or not device_id.strip():
+        return
+    h = device_hash(device_id)
+    row = db.get(TrialDevice, h)
+    if user.trial_ends_at is None:
+        used = row is not None and row.user_id != user.id
+        user.trial_ends_at = now() if used else now() + timedelta(days=TRIAL_DAYS)
+    if row is None:
+        db.add(TrialDevice(device_hash=h, user_id=user.id))
+
+
 def status(db: Session, user: User) -> dict:
     sub = active_subscription(db, user.id)
     trial_end = aware(user.trial_ends_at)
     if sub:
         state = "active"
-    elif trial_end is None or trial_end > now():
-        state = "trial"   # no trial date (should not happen after 0011): never lock by mistake
+    elif trial_end is not None and trial_end > now():
+        state = "trial"
     else:
         state = "expired"
     return {
         "state": state,
         "enforced": settings.SUBSCRIPTION_ENFORCED,
         "trial_ends_at": trial_end.isoformat() if trial_end else None,
+        # False when the month never ran: a second account on a phone that already had one,
+        # or an account not yet signed in from a phone
+        "had_free_month": bool(trial_end and aware(user.created_at)
+                               and trial_end - aware(user.created_at) > timedelta(days=1)),
         "expires_at": aware(sub.expires_at).isoformat() if sub else None,
         "product_id": sub.product_id if sub else None,
         "auto_renewing": bool(sub.auto_renewing) if sub else False,

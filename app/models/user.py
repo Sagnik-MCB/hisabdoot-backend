@@ -29,10 +29,10 @@ class User(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     token_version = Column(Integer, nullable=False, default=0, server_default="0")
     # Subscription (13 Dec 2026): the free first month ends here; after it the app needs an
-    # active Google Play subscription. Set at registration; existing users got 30 days from
-    # the deploy (migration 0011).
-    trial_ends_at = Column(DateTime(timezone=True), nullable=True,
-                           default=lambda: _now() + timedelta(days=TRIAL_DAYS))
+    # active Google Play subscription. Existing users got 30 days from the deploy (0011).
+    # NULL = not started: the month starts at the first register/login from a phone, once
+    # per phone (services/billing.claim_trial, table trial_devices).
+    trial_ends_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class RefreshToken(Base):
@@ -44,6 +44,17 @@ class RefreshToken(Base):
     family_id = Column(String, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     revoked = Column(Boolean, nullable=False, default=False, server_default="false")
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class TrialDevice(Base):
+    """A phone that has already given a free month (13 Dec 2026). device_hash is an HMAC of the
+    phone's Android ID, never the ID itself. No foreign key: the row stays when the account is
+    deleted, so a new account on the same phone gets no second free month."""
+    __tablename__ = "trial_devices"
+
+    device_hash = Column(String(64), primary_key=True)
+    user_id = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

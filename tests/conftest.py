@@ -91,7 +91,9 @@ PW = "correct-horse-1"
 
 
 def register(client, email="a@hisab.dev", password=PW):
-    r = client.post("/api/v1/auth/register", json={"email": email, "password": password})
+    # each test account registers from its own phone, so it gets its free month
+    r = client.post("/api/v1/auth/register", json={"email": email, "password": password,
+                                                   "device_id": "phone-" + email})
     assert r.status_code == 201, r.text
     return r.json()
 
