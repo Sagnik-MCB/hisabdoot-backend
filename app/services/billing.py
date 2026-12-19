@@ -7,6 +7,7 @@ never decides by itself: it sends the purchase token, the server asks Google."""
 import hashlib
 import hmac
 import json
+import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -22,6 +23,7 @@ from app.models.user import TRIAL_DAYS, Subscription, TrialDevice, User
 
 SCOPE = "https://www.googleapis.com/auth/androidpublisher"
 API = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications"
+log = logging.getLogger("hisabdoot.billing")
 # Play states that give access until expiry (a cancelled plan runs to the end of its period)
 ENTITLED = {"SUBSCRIPTION_STATE_ACTIVE", "SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
             "SUBSCRIPTION_STATE_CANCELED"}
@@ -104,22 +106,51 @@ def has_access(db: Session, user: User) -> bool:
 _token_cache: dict = {}
 
 
+def _google_error(r: "httpx.Response") -> str:
+    """Only Google's error code/reason/message, for the logs. Never the request, the key,
+    the JSON or a token. Token endpoint: {"error", "error_description"}; Play API:
+    {"error": {"code", "status", "message", "errors": [{"reason"}]}}."""
+    try:
+        body = r.json()
+    except ValueError:
+        return "(no JSON body)"
+    err = body.get("error") if isinstance(body, dict) else None
+    if isinstance(err, str):                                   # oauth2 token endpoint
+        out = f"error={err} description={body.get('error_description', '')}"
+    elif isinstance(err, dict):                                # androidpublisher
+        reasons = ",".join(str(e.get("reason", "")) for e in err.get("errors") or [] if isinstance(e, dict))
+        out = f"status={err.get('status', '')} reason={reasons} message={err.get('message', '')}"
+    else:
+        out = "(no error field)"
+    return out[:300]
+
+
 def _access_token() -> str:
     raw = settings.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON.strip()
     if not raw:
         raise ApiError(503, "billing_not_configured")
     if _token_cache.get("exp", 0) > time.time() + 60:
         return _token_cache["tok"]
-    info = json.loads(raw)
-    iat = int(time.time())
-    assertion = jwt.encode({"iss": info["client_email"], "scope": SCOPE,
-                            "aud": info.get("token_uri", "https://oauth2.googleapis.com/token"),
-                            "iat": iat, "exp": iat + 3600},
-                           info["private_key"], algorithm="RS256",
-                           headers={"kid": info.get("private_key_id")} if info.get("private_key_id") else None)
-    r = httpx.post(info.get("token_uri", "https://oauth2.googleapis.com/token"), timeout=15,
-                   data={"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion})
+    try:
+        info = json.loads(raw)
+        iat = int(time.time())
+        assertion = jwt.encode({"iss": info["client_email"], "scope": SCOPE,
+                                "aud": info.get("token_uri", "https://oauth2.googleapis.com/token"),
+                                "iat": iat, "exp": iat + 3600},
+                               info["private_key"], algorithm="RS256",
+                               headers={"kid": info.get("private_key_id")} if info.get("private_key_id") else None)
+    except Exception as e:
+        # class name only: the message of a JSON/key error can quote part of the key
+        log.error("billing token: service account JSON could not be used (%s)", type(e).__name__)
+        raise
+    try:
+        r = httpx.post(info.get("token_uri", "https://oauth2.googleapis.com/token"), timeout=15,
+                       data={"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion})
+    except httpx.HTTPError as e:
+        log.error("billing token: request to Google failed (%s)", type(e).__name__)
+        raise
     if r.status_code != 200:
+        log.error("billing token: billing_auth_failed HTTP %s %s", r.status_code, _google_error(r))
         raise ApiError(502, "billing_auth_failed")
     d = r.json()
     _token_cache.update(tok=d["access_token"], exp=time.time() + int(d.get("expires_in", 3600)))
@@ -129,11 +160,18 @@ def _access_token() -> str:
 def fetch_purchase(token: str) -> dict:
     """purchases.subscriptionsv2.get: the purchase as Google sees it."""
     pkg = settings.GOOGLE_PLAY_PACKAGE_NAME
-    r = httpx.get(f"{API}/{pkg}/purchases/subscriptionsv2/tokens/{token}", timeout=15,
-                  headers={"Authorization": f"Bearer {_access_token()}"})
+    try:
+        r = httpx.get(f"{API}/{pkg}/purchases/subscriptionsv2/tokens/{token}", timeout=15,
+                      headers={"Authorization": f"Bearer {_access_token()}"})
+    except httpx.HTTPError as e:
+        log.error("billing check: request to Google failed (%s)", type(e).__name__)
+        raise
     if r.status_code in (400, 404, 410):
+        log.warning("billing check: purchase_invalid HTTP %s %s", r.status_code, _google_error(r))
         raise ApiError(422, "purchase_invalid")
     if r.status_code != 200:
+        log.error("billing check: billing_check_failed HTTP %s package=%s %s",
+                  r.status_code, pkg, _google_error(r))
         raise ApiError(502, "billing_check_failed")
     return r.json()
 
