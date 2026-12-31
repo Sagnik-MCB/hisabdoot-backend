@@ -81,10 +81,11 @@ def test_calendar_top_ten_and_year_on_year(client, db):
          + [dict(amt=7_000, date=f"{MK}-01".replace(MK[:4], str(int(MK[:4]) - 1), 1), acc=cash, cat=food)])
     d = _data(client, h)
     assert d["calendar"] == [{"d": f"{MK}-01", "v": 78_000}]
-    assert len(d["top"]) == 10 and d["top"][0]["amt"] == 12_000 and d["top"][0]["id"]
+    # 31 Dec 2026: every expense, largest first (was the top 10)
+    assert len(d["top"]) == 12 and d["top"][0]["amt"] == 12_000 and d["top"][0]["id"]
     assert d["yoy"]["exp"] == 7_000 and d["yoy"]["cats"][0] == {"k": "Blinkit", "id": food, "now": 78_000, "prev": 7_000}
     html = client.post(f"{API}/reports/html", headers=h, json={"kind": "month", "date": TD}).text
-    assert "Calendar" in html and "Compared with last year" in html and "Top spends" in html
+    assert "Calendar" in html and "Compared with last year" in html and "All spends" in html
 
 
 def test_unusual_spending_rule(client, db):

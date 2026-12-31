@@ -20,8 +20,11 @@ class ReportPeriod(BaseModel):
     cat: Optional[str] = Field(None, max_length=64)
     acc: Optional[str] = Field(None, max_length=64)
     tag: Optional[str] = Field(None, max_length=30)
+    # 31 Dec 2026: one estimate: its item ids (the same name in each month, comma-separated),
+    # or "none" for Unplanned entries
+    item: Optional[str] = Field(None, max_length=4000)
 
-    @field_validator("cat", "acc", "tag")
+    @field_validator("cat", "acc", "tag", "item")
     @classmethod
     def _blank_none(cls, v: Optional[str]) -> Optional[str]:
         return (v or "").strip() or None
@@ -87,7 +90,10 @@ class ReportData(BaseModel):
     budget: List[ChartRow]
     accts: List[ChartRow]
     exceeded: List[Any]
-    top: List[Any]
+    top: List[Any]                # 31 Dec 2026: every expense of the period, largest first
+    # 31 Dec 2026: spending per estimate (Unplanned last), and the estimate filter's choices
+    items: List[ChartRow] = []
+    estimates: List[Any] = []     # [{k: name, id: "id1,id2" | "none"}]
     # raw transactions for the table
     transactions: List[Any] = []
     # HIS-94: e.g. "Food · Cash · #office"; empty when nothing is filtered
