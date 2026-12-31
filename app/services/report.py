@@ -18,7 +18,9 @@ from fractions import Fraction
 
 MAX_REPORT_BYTES = 5_000_000 - 100_000   # HIS-96 (NF-07): under 5 MB, with a margin
 NOTE_MAX = 120
+SPENDS_PER_PAGE = 10   # 31 Dec 2026: All spends, in the app and the file
 TX_SLOT = "\x00TX\x00"
+SP_SLOT = "\x00SP\x00"
 
 PAL = ["#08765D","#F4B740","#E45D50","#3B6FD4","#7BD3B1","#8B5CC4","#C2417A","#6B7C86"]
 
@@ -101,6 +103,30 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
     def is_hidden(t) -> bool:  # HD-05: hidden flag or linked to a hidden plan item
         return bool(t.hidden) or (t.item_id in hidden_items)
 
+    # 31 Dec 2026: the estimates of the period's months. One name is one estimate across months
+    # (like Budget vs actual); a hidden item is its own estimate, under its decrypted name.
+    item_key: Dict[str, str] = {}        # item id -> estimate key
+    key_label: Dict[str, str] = {}
+    key_ids: Dict[str, List[str]] = {}
+    mk_ = mk_of(a)
+    while mk_ <= mk_of(b):
+        p_ = get_plan(db, user_id, mk_)
+        for it in (p_.items if p_ else []):
+            if it.hidden and not (inc_hidden and shown(db, item_id=it.id)):
+                continue
+            k_ = ("h:" + it.id) if it.hidden else it.name
+            item_key[it.id] = k_
+            key_label.setdefault(k_, (names.get(it.id) or "Hidden item") if it.hidden else it.name)
+            key_ids.setdefault(k_, []).append(it.id)
+        mk_ = add_month(mk_, 1)
+
+    def est_key(t) -> str:
+        return item_key.get(t.item_id, "none") if t.item_id else "none"
+
+    estimates = sorted(({"k": key_label[k_], "id": ",".join(ids)} for k_, ids in key_ids.items()),
+                       key=lambda e: e["k"].lower()) + [{"k": "Unplanned", "id": "none"}]
+    f_items = {x for x in (period.item or "").split(",") if x}
+
     # HIS-94 (RP-06): the filter applies to every figure, graph and table of the report
     f_tag = (period.tag or "").lower()
 
@@ -113,12 +139,21 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
             return False
         if f_tag and not any(f_tag == (g or "").lower() for g in (t.tags or [])):
             return False
+        if f_items:
+            if t.type == "transfer":
+                return False
+            if not (t.item_id in f_items if t.item_id else "none" in f_items):
+                return False
         return True
 
+    item_label = " / ".join(dict.fromkeys(
+        "Unplanned" if x == "none" else key_label.get(item_key.get(x, ""), "")
+        for x in sorted(f_items, key=lambda x: x == "none"))) if f_items else ""
     filter_label = " · ".join(x for x in (
         _cat_name(period.cat) if period.cat else "",
         _acc_name(period.acc) if period.acc else "",
-        f"#{period.tag}" if period.tag else "") if x)
+        f"#{period.tag}" if period.tag else "",
+        item_label.strip(" /")) if x)
 
     def rows_between(x: str, y: str) -> List[Transaction]:
         return [t for t in db.query(Transaction).filter(
@@ -154,6 +189,14 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
     cats = id_rows(ex_txns, lambda t: t.cat, _cat_name)
     sources = id_rows(in_txns, lambda t: t.cat, _cat_name)
     accts = id_rows(ex_txns, lambda t: t.acc, _acc_name)
+    # 31 Dec 2026: spending per estimate; a tap opens that estimate's entries
+    by_est: Dict[str, int] = {}
+    for t in ex_txns:
+        by_est[est_key(t)] = by_est.get(est_key(t), 0) + t.amt
+    est_rows = sorted([ChartRow(k=key_label[k_], v=[v], id=",".join(key_ids[k_]), a=a, b=b)
+                    for k_, v in by_est.items() if k_ != "none"], key=lambda r: r.v[0], reverse=True)
+    if by_est.get("none"):
+        est_rows.append(ChartRow(k="Unplanned", v=[by_est["none"]], id="none", a=a, b=b))
 
     # Income vs expense bars
     span = (date.fromisoformat(b) - date.fromisoformat(a)).days + 1
@@ -204,7 +247,7 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
             if t.type in ("expense", "income") and t.item_id:
                 # income received for an item counts against its spending (decision 13 Dec 2026)
                 act_of[t.item_id] = act_of.get(t.item_id, 0) + (-t.amt if t.type == "income" else t.amt)
-    filtered = bool(period.cat or period.acc or period.tag)
+    filtered = bool(period.cat or period.acc or period.tag or period.item)
     for mk_ in months_range:
         plan = get_plan(db, user_id, mk_)
         if not plan:
@@ -247,10 +290,10 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
     def note_of(t) -> str:
         return (notes.get(t.id) or t.note or "") if is_hidden(t) else (t.note or "")
 
-    # HIS-108: top 10 spends
-    top10 = sorted(ex_txns, key=lambda t: (-t.amt, t.date))[:10]
+    # 31 Dec 2026: all spends, largest first (was the top 10); shown 10 to a page
     top = [{"id": t.id, "date": t.date, "cat": _cat_name(t.cat), "cat_id": t.cat, "amt": t.amt,
-            "note": note_of(t)} for t in top10]
+            "note": note_of(t), "item": "Unplanned" if est_key(t) == "none" else key_label[est_key(t)]}
+           for t in sorted(ex_txns, key=lambda t: (-t.amt, t.date))]
 
     # HIS-108: calendar (spending per day)
     cal: Dict[str, int] = {}
@@ -326,7 +369,7 @@ def build_report_data(db: Session, user_id: str, period: ReportPeriod) -> Report
         es=es, es_mk=closing_mk,
         ive=ive, daily=daily, trend=trend,
         cats=cats, sources=sources, budget=budget_rows, accts=accts,
-        exceeded=exceeded, top=top, transactions=tx_out,
+        exceeded=exceeded, top=top, transactions=tx_out, items=est_rows, estimates=estimates,
         filter_label=filter_label, calendar=calendar, yoy=yoy, unusual=unusual,
     )
 
@@ -423,13 +466,13 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
                 f'<span><i style="background:{c}"></i>{n}</span>' for n,c in sc) + "</div>"
         return f'<svg class="ch" viewBox="0 0 320 152" role="img" aria-label="{esc(label)}">{b}</svg>{legend}'
 
-    def ch_donut(rows, label):
+    def ch_donut(rows, label, unit="categories"):
         tot = sum(r.v[0] for r in rows)
         if not tot:
             return '<p class="muted">No data.</p>'
         if len(rows) > 8:
             rest = sum(r.v[0] for r in rows[7:])
-            rows = rows[:7] + [ChartRow(k=f"Rest ({len(rows)-7} categories)", v=[rest])]
+            rows = rows[:7] + [ChartRow(k=f"Rest ({len(rows)-7} {unit})", v=[rest])]
         C = 2 * 3.14159 * 52
         off = 0
         circles = ""
@@ -542,6 +585,36 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
                         + ("" if h else f" of {_fmt(u['now'])} (usual about {_fmt(u['avg'])})") + ".</p>")
         return out
 
+    def spend_rows() -> List[str]:
+        """31 Dec 2026: one short row per expense, largest first (All spends)."""
+        return [f'<tr><td>{d_label(t["date"])}</td><td>{esc(t["cat"])}</td><td>{esc(t.get("item") or "")}</td>'
+                + ("" if h else f'<td>{_fmt(t["amt"])}</td>') + "</tr>" for t in data.top]
+
+    def spends_html(rows: List[str], total: int) -> str:
+        """31 Dec 2026: every expense, largest first, 10 to a page. Pages switch with radio
+        buttons and CSS only (the file has no script)."""
+        if not total:
+            return '<p class="muted">No expenses in this period.</p>'
+        per = SPENDS_PER_PAGE
+        n = (len(rows) + per - 1) // per
+        head = '<tr><th>Date</th><th>Category</th><th>Estimate</th>' + ("" if h else "<th>Amount</th>") + "</tr>"
+        bodies = "".join(f'<tbody class="s{i}">' + "".join(rows[i * per:(i + 1) * per]) + "</tbody>"
+                         for i in range(n))
+        paged = n > 1
+        radios = "".join(f'<input type="radio" name="sp" id="sp{i}"{" checked" if i == 0 else ""}>'
+                         for i in range(n)) if paged else ""
+        pager = ('<div class="pager">Page ' + "".join(f'<label for="sp{i}">{i + 1}</label>' for i in range(n))
+                 + "</div>") if paged else ""
+        style = ("<style>" + "".join(
+            f"#sp{i}:checked~.scroll .s{i}{{display:table-row-group}}"
+            f"#sp{i}:checked~.pager label[for=sp{i}]{{background:#086B55;color:#fff;border-color:#086B55}}"
+            for i in range(n)) + "</style>") if paged else ""
+        left = total - len(rows)
+        more = (f'<p class="muted">{left} smaller expenses are not shown here, to keep this file small. '
+                "They are on the Transactions page.</p>") if left else ""
+        return (f'<p class="muted">{total} expenses, largest first.</p>' + style + radios + pager
+                + f'<div class="scroll"><table class="sp{" paged" if paged else ""}">{head}{bodies}</table></div>' + more)
+
     def tx_rows() -> List[str]:
         """HIS-96 (NF-07): one short row per entry, a date row when the date changes."""
         out: List[str] = []
@@ -575,11 +648,8 @@ def build_html_report(db: Session, user_id: str, period: ReportPeriod, pages: Li
                ch_bars([ChartRow(k=r.k, v=[r.v[0]]) for r in data.ive], ["Income"], "Income over time")),
         # 2: Expenses
         card("Category share", ch_donut(data.cats, "Category share"))
-        + card("Top spends", '<div class="scroll"><table><tr><th>Date</th><th>Category</th>'
-               + ("" if h else "<th>Amount</th>") + "</tr>"
-               + "".join(f'<tr><td>{d_label(t["date"])}</td><td>{esc(t["cat"])}</td>'
-                         + ("" if h else f'<td>{_fmt(t["amt"])}</td>') + "</tr>"
-                         for t in data.top) + "</table></div>")
+        + card("Estimate share", ch_donut(data.items, "Spending by estimate", "estimates"))
+        + card("All spends", SP_SLOT)
         + card("Account split", ch_h(data.accts, "Account split")),
         # 3: Trends
         card("Daily spending", ch_bars(data.daily, ["Spent"], "Daily spending"))
@@ -623,6 +693,8 @@ h2{font-size:16px;margin:0 0 8px}.tiles{display:grid;grid-template-columns:1fr 1
 .log td{vertical-align:top}.log small{display:block;color:var(--mu);font-size:12px;overflow-wrap:anywhere}
 .nw,.num{white-space:nowrap}th.num,td.num{text-align:right}td.num{font-weight:700}.num.in{color:var(--in)}.muted{color:var(--mu)}
 footer{color:var(--mu);font-size:12px;text-align:center;padding:8px}
+.sp.paged tbody{display:none}.sp td:first-child{white-space:nowrap}.sp td:nth-child(4){text-align:right;font-weight:700;white-space:nowrap}.pager{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0;font-size:13px;color:var(--mu)}
+.pager label{min-width:32px;text-align:center;padding:5px 8px;border-radius:99px;border:1px solid var(--ln);background:var(--card);color:var(--fg);cursor:pointer;font-weight:600}
 .log td{padding:4px 8px}.log tr.d td{background:var(--bg);font-weight:700;font-size:12px;color:var(--mu)}
 .log .n{text-align:right;white-space:nowrap;font-weight:700}.log .i{color:var(--in)}
 .cal{table-layout:fixed;text-align:center}.cal td,.cal th{text-align:center;padding:4px 0;border:0}
@@ -659,8 +731,26 @@ footer{color:var(--mu);font-size:12px;text-align:center;padding:8px}
             f'{inputs}{nav_html}{pages_html}'
             f'<footer>Know your money. Stay in control.</footer>'
             f'</div></body></html>')
-    if TX_SLOT not in html:
+    if SP_SLOT in html:
+        # 31 Dec 2026: All spends gets the room the Transactions page leaves; should every
+        # expense not fit, the largest are kept and the rest counted
+        html = html.replace(SP_SLOT, "\x00SPX\x00")
+    html = _fit_transactions(html, tx_rows) if TX_SLOT in html else html
+    if "\x00SPX\x00" not in html:
         return html
+    sp = spend_rows()
+    room = MAX_REPORT_BYTES - len(html.encode()) - 600
+    k, used = 0, 0
+    while k < len(sp):
+        extra = len(sp[k].encode()) + (240 if k % SPENDS_PER_PAGE == 0 else 0)   # a new page's rule and label
+        if used + extra > room:
+            break
+        used += extra
+        k += 1
+    return html.replace("\x00SPX\x00", spends_html(sp[:k], len(sp)))
+
+
+def _fit_transactions(html: str, tx_rows) -> str:
     # HIS-96 (NF-07): the file stays under the size limit. Should a year of entries not fit,
     # the newest ones are kept and the rest are counted.
     rows = tx_rows()

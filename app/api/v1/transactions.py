@@ -122,7 +122,15 @@ def list_transactions(
     if acc:
         qq = qq.filter((Transaction.acc == acc) | (Transaction.to_acc == acc))
     if item_id:
-        qq = qq.filter(Transaction.item_id == item_id)
+        # 31 Dec 2026: one estimate across months ("id1,id2"), or "none" for Unplanned entries
+        ids = [x.strip() for x in item_id.split(",") if x.strip()][:50]
+        want = [x for x in ids if x != "none"]
+        cond = Transaction.item_id.in_(want) if want else None
+        if "none" in ids:
+            unplanned = Transaction.item_id.is_(None) & (Transaction.type != "transfer")
+            cond = unplanned if cond is None else (cond | unplanned)
+        if cond is not None:
+            qq = qq.filter(cond)
     if min_amt is not None:
         qq = qq.filter(Transaction.amt >= min_amt)
     if max_amt is not None:
