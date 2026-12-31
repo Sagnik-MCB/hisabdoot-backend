@@ -18,7 +18,7 @@ from app.schemas.plan import (MAX_BALANCE, MONTH_RE, AlertOut, AlertReadRequest,
                               MonthlyPlanOut, PlanChangeOut, PlanItemCreate, PlanItemOut,
                               PlanItemUpdate)
 from app.services.calc import (approve, lock_plan, approved_es, forecast_es, formula_es, get_plan,
-                               hidden_keys, item_stats, mk_of, pending_list, plan_month_balance,
+                               hidden_keys, item_stats, mk_of, pending_list, money_in_hand,
                                item_has_entries, pending_picked, refresh_closed, run_checks,
                                shown, spent, start_es, today_str, unrevealed)
 
@@ -157,27 +157,29 @@ def _item_name(body) -> str:
     return name
 
 
-def _check_money(db: Session, user: User, mk: str, M: int) -> None:
-    """Decision 05 Dec 2026: money in hand must equal the accounts' total when the month starts."""
-    balance = plan_month_balance(db, user.id, mk)
+def _check_money(db: Session, user: User, mk: str, M: int, unlocked: bool) -> None:
+    """Decision 05 Dec 2026: money in hand must equal the accounts' total when the month starts.
+    31 Dec 2026: the same figure the screen shows (money_in_hand), shown hidden entries too."""
+    balance = money_in_hand(db, user.id, mk, unlocked)
     if M != balance:
         raise ApiError(422, "money_mismatch", balance=balance)
 
 
 @router.get("/{mk}/money-in-hand")
-def money_in_hand(mk: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def money_in_hand_route(mk: str, db: Session = Depends(get_db), user: User = Depends(get_current_user),
+                        unlocked: bool = Depends(unlock_state)):
     """Total of all accounts up to the day before the month starts: the M a new plan must use."""
-    return {"month_key": mk, "balance": plan_month_balance(db, user.id, mk)}
+    return {"month_key": mk, "balance": money_in_hand(db, user.id, mk, unlocked)}
 
 
 @router.post("", response_model=MonthlyPlanOut, status_code=201)
 def create_plan(body: MonthlyPlanCreate, db: Session = Depends(get_db),
-                user: User = Depends(get_current_user)):
+                user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
     if body.month_key > mk_of(today_str()):
         raise ApiError(422, "future_month")
     if get_plan(db, user.id, body.month_key):
         raise ApiError(409, "plan_exists")
-    _check_money(db, user, body.month_key, body.M)
+    _check_money(db, user, body.month_key, body.M, unlocked)
     plan = MonthlyPlan(id=new_id(), user_id=user.id, month_key=body.month_key, M=body.M, M0=body.M,
                        saved_at=today_str())
     db.add(plan); db.flush()

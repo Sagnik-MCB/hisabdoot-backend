@@ -207,6 +207,20 @@ def plan_month_balance(db: Session, user_id: str, mk: str) -> int:
     return total_balance(db, user_id, upto=add_days(f"{mk}-01", -1))
 
 
+def money_in_hand(db: Session, user_id: str, mk: str, unlocked: bool) -> int:
+    """31 Dec 2026: the money in hand a new plan starts with, as the Plan screen shows it.
+    While the user shows hidden data (valid X-Unlock), the hidden entries they picked
+    (X-Reveal) count too. The screen's figure and the new-plan check both use this one
+    function, so a plan saved with Show hidden on no longer fails the check."""
+    old = db.info.get(REVEAL_KEY)
+    if unlocked:
+        db.info[REVEAL_KEY] = True
+    try:
+        return plan_month_balance(db, user_id, mk)
+    finally:
+        db.info[REVEAL_KEY] = old
+
+
 def require_plan(db: Session, user_id: str, d: str) -> MonthlyPlan:
     """Decision 05 Dec 2026: no entry is saved in a month that has no plan."""
     from app.core.errors import ApiError
