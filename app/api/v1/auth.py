@@ -12,7 +12,7 @@ from app.core.security import (create_access_token, dummy_verify, hash_password,
                                hash_refresh_token, new_id, new_refresh_token, utcnow,
                                verify_secret)
 from app.models.user import LoginAttempt, RefreshToken, User
-from app.schemas.auth import AuthOut, LoginIn, RefreshIn, RegisterIn, TokenPair, UserOut
+from app.schemas.auth import AuthOut, LoginIn, RefreshIn, RegisterIn, ResetPasswordIn, TokenPair, UserOut
 from app.services import billing
 from app.services.seed import claim_legacy, ensure_settings, lock_registration, seed_user_defaults
 
@@ -71,15 +71,36 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
         raise ApiError(409, "email_taken")
 
 
-@router.post("/login", response_model=AuthOut)
-def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
-    key = f"{body.email}|{_client_ip(request)}"
+def _check_attempts(db: Session, key: str):
+    """The attempt row for `key` (email|ip), or 429 while it is locked."""
     now = utcnow()
     att = db.get(LoginAttempt, key)
     if att and att.locked_until and att.locked_until > now:
         retry = int((att.locked_until - now).total_seconds()) + 1
         raise ApiError(429, "too_many_attempts", retry_after=retry,
                        headers={"Retry-After": str(retry)})
+    return att
+
+
+def _count_fail(db: Session, key: str, att) -> None:
+    """One more failure for `key`; LOGIN_MAX_FAILS within the window lock it."""
+    now = utcnow()
+    window = timedelta(minutes=settings.LOGIN_LOCK_MINUTES)
+    if not att:
+        att = LoginAttempt(key=key, fails=0, first_at=now)
+        db.add(att)
+    elif att.first_at is None or now - att.first_at > window or att.locked_until:
+        att.fails, att.first_at, att.locked_until = 0, now, None
+    att.fails += 1
+    if att.fails >= settings.LOGIN_MAX_FAILS:
+        att.locked_until = now + window
+    db.commit()
+
+
+@router.post("/login", response_model=AuthOut)
+def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
+    key = f"{body.email}|{_client_ip(request)}"
+    att = _check_attempts(db, key)
 
     user = db.query(User).filter(User.email == body.email).first()
     ok = False
@@ -91,20 +112,47 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
         dummy_verify()
 
     if not ok:
-        window = timedelta(minutes=settings.LOGIN_LOCK_MINUTES)
-        if not att:
-            att = LoginAttempt(key=key, fails=0, first_at=now)
-            db.add(att)
-        elif att.first_at is None or now - att.first_at > window or att.locked_until:
-            att.fails, att.first_at, att.locked_until = 0, now, None
-        att.fails += 1
-        if att.fails >= settings.LOGIN_MAX_FAILS:
-            att.locked_until = now + window
-        db.commit()
+        _count_fail(db, key, att)
         raise ApiError(401, "invalid_credentials")
 
     if att:
         db.delete(att)
+    billing.claim_trial(db, user, body.device_id)
+    return _auth_out(db, user)
+
+
+@router.post("/reset-password", response_model=AuthOut)
+def reset_password(body: ResetPasswordIn, request: Request, db: Session = Depends(get_db)):
+    """2 Jan 2027: forgot password on the login screen. The account is proved with the app
+    password or the recovery key set in the app; no email is sent. Both limits apply: the
+    login one per email and IP, and the app lock's own (shared with unlocking the app). Every
+    failure gives the same answer, so it never tells whether an email has an account. On
+    success every session is ended and the user is logged in with the new password."""
+    from app.api.v1.settings import _begin_attempt, _reset_fails, _verify_password, _verify_recovery
+    from app.models.settings import AppSettings
+
+    key = f"reset|{body.email}|{_client_ip(request)}"
+    att = _check_attempts(db, key)
+    user = db.query(User).filter(User.email == body.email).first()
+    s = db.query(AppSettings).filter(AppSettings.user_id == user.id).first() if user else None
+    ok = False
+    if s and (s.pw_hash if body.method == "password" else s.recovery_hash):
+        _begin_attempt(db, s)   # 429 while the app lock is locked
+        ok = (_verify_password(s, body.credential) if body.method == "password"
+              else _verify_recovery(s, body.credential))
+    else:
+        dummy_verify()
+    if not ok:
+        _count_fail(db, key, att)
+        raise ApiError(401, "reset_failed")
+
+    _reset_fails(s)
+    if att:
+        db.delete(att)
+    user.password_hash = hash_password(body.new_password)
+    user.token_version = (user.token_version or 0) + 1      # old access tokens stop working
+    db.query(RefreshToken).filter(RefreshToken.user_id == user.id).update(
+        {RefreshToken.revoked: True}, synchronize_session=False)
     billing.claim_trial(db, user, body.device_id)
     return _auth_out(db, user)
 
