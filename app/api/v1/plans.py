@@ -18,7 +18,7 @@ from app.schemas.plan import (MAX_BALANCE, MONTH_RE, AlertOut, AlertReadRequest,
                               MonthlyPlanOut, PlanChangeOut, PlanItemCreate, PlanItemOut,
                               PlanItemUpdate)
 from app.services.calc import (approve, lock_plan, approved_es, forecast_es, formula_es, get_plan,
-                               hidden_keys, item_stats, mk_of, pending_list, plan_month_balance,
+                               hidden_keys, item_stats, mk_of, pending_list, money_in_hand, hidden_start_delta,
                                item_has_entries, pending_picked, refresh_closed, run_checks,
                                shown, spent, start_es, today_str, unrevealed)
 
@@ -76,7 +76,9 @@ def _plan_out(plan: MonthlyPlan, db: Session, user_id: str, show_hidden: bool) -
         it = items.get(item_id)
         return max(0, spent(db, user_id, mk, item_id) - it.E) if it else 0
     return MonthlyPlanOut(
-        id=plan.id, month_key=mk, M=plan.M, M0=plan.M0, saved_at=plan.saved_at,
+        # 1 Jan 2027: M is saved without hidden entries; the shown ones are added back here
+        id=plan.id, month_key=mk, M=plan.M + (d := hidden_start_delta(db, user_id, mk)),
+        M0=None if plan.M0 is None else plan.M0 + d, saved_at=plan.saved_at,
         closed_date=plan.closed_date,
         closed_start_es=plan.closed_start_es, closed_end_es=plan.closed_end_es,
         closed_estimates=plan.closed_estimates, closed_actual=plan.closed_actual,
@@ -157,28 +159,32 @@ def _item_name(body) -> str:
     return name
 
 
-def _check_money(db: Session, user: User, mk: str, M: int) -> None:
-    """Decision 05 Dec 2026: money in hand must equal the accounts' total when the month starts."""
-    balance = plan_month_balance(db, user.id, mk)
+def _check_money(db: Session, user: User, mk: str, M: int, unlocked: bool) -> None:
+    """Decision 05 Dec 2026: money in hand must equal the accounts' total when the month starts.
+    31 Dec 2026: the same figure the screen shows (money_in_hand), shown hidden entries too."""
+    balance = money_in_hand(db, user.id, mk, unlocked)
     if M != balance:
         raise ApiError(422, "money_mismatch", balance=balance)
 
 
 @router.get("/{mk}/money-in-hand")
-def money_in_hand(mk: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def money_in_hand_route(mk: str, db: Session = Depends(get_db), user: User = Depends(get_current_user),
+                        unlocked: bool = Depends(unlock_state)):
     """Total of all accounts up to the day before the month starts: the M a new plan must use."""
-    return {"month_key": mk, "balance": plan_month_balance(db, user.id, mk)}
+    return {"month_key": mk, "balance": money_in_hand(db, user.id, mk, unlocked)}
 
 
 @router.post("", response_model=MonthlyPlanOut, status_code=201)
 def create_plan(body: MonthlyPlanCreate, db: Session = Depends(get_db),
-                user: User = Depends(get_current_user)):
+                user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
     if body.month_key > mk_of(today_str()):
         raise ApiError(422, "future_month")
     if get_plan(db, user.id, body.month_key):
         raise ApiError(409, "plan_exists")
-    _check_money(db, user, body.month_key, body.M)
-    plan = MonthlyPlan(id=new_id(), user_id=user.id, month_key=body.month_key, M=body.M, M0=body.M,
+    _check_money(db, user, body.month_key, body.M, unlocked)
+    # 1 Jan 2027: saved without the shown hidden entries, so M matches the accounts both ways
+    M = body.M - hidden_start_delta(db, user.id, body.month_key, unlocked)
+    plan = MonthlyPlan(id=new_id(), user_id=user.id, month_key=body.month_key, M=M, M0=M,
                        saved_at=today_str())
     db.add(plan); db.flush()
     for i, it in enumerate(body.items):
@@ -352,7 +358,7 @@ def close_month(mk: str, db: Session = Depends(get_db), user: User = Depends(get
 
 @router.patch("/{mk}", response_model=MonthlyPlanOut)
 def update_plan(mk: str, body: dict, db: Session = Depends(get_db),
-                user: User = Depends(get_current_user)):
+                user: User = Depends(get_current_user), unlocked: bool = Depends(unlock_state)):
     plan = _owned_plan(db, user, mk)
     if plan.closed_date:
         raise ApiError(409, "month_closed")
@@ -363,7 +369,9 @@ def update_plan(mk: str, body: dict, db: Session = Depends(get_db),
         # only a new plan must match the accounts (decision 05 Dec 2026)
         if plan.M0 is None:
             plan.M0 = plan.M
-        plan.M = body["M"]   # the difference from M0 waits as a pending change (HIS-35)
+        # the difference from M0 waits as a pending change (HIS-35). 1 Jan 2027: the typed
+        # amount is as shown, so the shown hidden entries are taken out before saving.
+        plan.M = body["M"] - hidden_start_delta(db, user.id, mk, unlocked)
     db.commit()
     run_checks(db, user.id, mk)
     return _plan_out(plan, db, user.id, False)
