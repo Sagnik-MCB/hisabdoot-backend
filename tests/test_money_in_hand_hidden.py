@@ -35,7 +35,7 @@ def test_show_hidden_on_plan_saves_with_shown_money(client):
     assert m == 1000000 - 100000 - 30000   # the hidden expense counts while shown
     r = _save(client, hu, m)
     assert r.status_code == 201, r.text
-    assert r.json()["M"] == m
+    assert client.get(f"{API}/plans/2026-12", headers=hu).json()["M"] == m
 
 
 def test_show_hidden_on_error_text_uses_shown_money(client):
@@ -67,3 +67,41 @@ def test_picked_hidden_entries_only(client):
     assert _save(client, other, 870000).json()["balance"] == 900000
     assert _shown(client, picked) == 870000
     assert _save(client, picked, 870000).status_code == 201
+
+
+def _plan(client, h, mk="2026-12"):
+    return client.get(f"{API}/plans/{mk}", headers=h).json()
+
+
+def test_plan_saved_with_hidden_on_matches_accounts_both_ways(client):
+    """1 Jan 2027: M is saved without hidden entries; while shown they are added back."""
+    h, hu, _ = _setup(client)
+    assert _save(client, hu, 870000).status_code == 201
+    off, on = _plan(client, h), _plan(client, hu)
+    assert off["M"] == off["M0"] == 900000 == _shown(client, h)
+    assert on["M"] == on["M0"] == 870000 == _shown(client, hu)
+    assert off["start_es"] == 900000 and on["start_es"] == 870000
+    assert on["approved_es"] - off["approved_es"] == -30000
+    assert on["formula_es"] - off["formula_es"] == -30000
+
+
+def test_plan_saved_with_hidden_off_matches_when_shown(client):
+    h, hu, hid = _setup(client)
+    assert _save(client, h, 900000).status_code == 201
+    assert _plan(client, hu)["M"] == 870000
+    assert _plan(client, {**hu, "X-Reveal": "t:someone-else"})["M"] == 900000
+    assert _plan(client, {**hu, "X-Reveal": f"t:{hid}"})["M"] == 870000
+
+
+def test_money_edit_with_hidden_on_is_the_same_change(client):
+    """Typing a new money in hand while hidden is shown makes the same saving change."""
+    h, hu, _ = _setup(client)
+    _save(client, h, 900000)
+    r = client.patch(f"{API}/plans/2026-12", headers=hu, json={"M": 875000})
+    assert r.status_code == 200, r.text
+    off, on = _plan(client, h), _plan(client, hu)
+    assert off["M"] == 905000 and on["M"] == 875000
+    assert off["M0"] == 900000 and on["M0"] == 870000
+    for hh in (h, hu):
+        pend = client.get(f"{API}/plans/2026-12/pending", headers=hh).json()
+        assert [p["amt"] for p in pend if p["key"] == "m:plan"] == [5000]

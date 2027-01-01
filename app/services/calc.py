@@ -221,6 +221,21 @@ def money_in_hand(db: Session, user_id: str, mk: str, unlocked: bool) -> int:
         db.info[REVEAL_KEY] = old
 
 
+def hidden_start_delta(db: Session, user_id: str, mk: str, unlocked: Optional[bool] = None) -> int:
+    """1 Jan 2027: how much the shown hidden entries before the month change the money held
+    when it starts. A plan's M is saved without them (writes never count hidden data), and
+    while hidden data is shown this is added back, so M matches the accounts both ways.
+    `unlocked` None = as this request reads (revealing or not)."""
+    if unlocked is None:
+        unlocked = revealing(db)
+    if not unlocked:
+        return 0
+    shown_bal = money_in_hand(db, user_id, mk, True)
+    with unrevealed(db):
+        raw = plan_month_balance(db, user_id, mk)
+    return shown_bal - raw
+
+
 def require_plan(db: Session, user_id: str, d: str) -> MonthlyPlan:
     """Decision 05 Dec 2026: no entry is saved in a month that has no plan."""
     from app.core.errors import ApiError
@@ -317,10 +332,11 @@ def saved_m(plan: MonthlyPlan) -> int:
 
 
 def start_es(plan: MonthlyPlan, db: Session = None) -> int:
-    """HIS-43: a hidden item's estimate is left out, as if it was never set."""
+    """HIS-43: a hidden item's estimate is left out, as if it was never set. 1 Jan 2027: M
+    with the shown hidden entries before the month (hidden_start_delta)."""
     db = db or object_session(plan)
-    return saved_m(plan) - sum(i.plan_e or 0 for i in plan.items
-                               if not i.removed and not hid_item(db, i))
+    m = saved_m(plan) + hidden_start_delta(db, plan.user_id, plan.month_key)
+    return m - sum(i.plan_e or 0 for i in plan.items if not i.removed and not hid_item(db, i))
 
 
 def hidden_keys(db: Optional[Session], plan: MonthlyPlan) -> set:
